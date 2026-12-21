@@ -9,16 +9,190 @@ public enum CommandTabGesture: Sendable {
     case quitSelected
 }
 
-nonisolated(unsafe) private var gestureHandler: (@Sendable (CommandTabGesture) -> Void)?
-nonisolated(unsafe) private var eventTapReference: CFMachPort?
-nonisolated(unsafe) private var eventTapRunLoopSource: CFRunLoopSource?
-nonisolated(unsafe) private var eventTapRunLoop: CFRunLoop?
-nonisolated(unsafe) private var gestureIsActive = false
-nonisolated(unsafe) private var suppressedKeyCodes: Set<Int64> = []
+private final class CommandTabTapState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (CommandTabGesture) -> Void)?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: CFRunLoop?
+    private var gestureIsActive = false
+    private var menuSessionActive = false
+    private var suppressedKeyCodes: Set<Int64> = []
 
-private func deliver(_ gesture: CommandTabGesture) {
-    gestureHandler?(gesture)
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return eventTap != nil
+    }
+
+    func setHandler(_ handler: (@Sendable (CommandTabGesture) -> Void)?) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func setMenuSessionActive(_ active: Bool) {
+        lock.lock()
+        menuSessionActive = active
+        if !active && !gestureIsActive {
+            suppressedKeyCodes.removeAll()
+        }
+        lock.unlock()
+    }
+
+    func configureStart(tap: CFMachPort, source: CFRunLoopSource?) {
+        lock.lock()
+        eventTap = tap
+        runLoopSource = source
+        lock.unlock()
+    }
+
+    func attachRunLoop(_ runLoop: CFRunLoop) -> (CFMachPort?, CFRunLoopSource?) {
+        lock.lock()
+        self.runLoop = runLoop
+        let result = (eventTap, runLoopSource)
+        lock.unlock()
+        return result
+    }
+
+    func stopAndClear() -> (CFMachPort?, CFRunLoop?) {
+        lock.lock()
+        let tap = eventTap
+        let currentRunLoop = runLoop
+        eventTap = nil
+        runLoopSource = nil
+        runLoop = nil
+        gestureIsActive = false
+        menuSessionActive = false
+        suppressedKeyCodes.removeAll()
+        lock.unlock()
+        return (tap, currentRunLoop)
+    }
+
+    func handleEvent(
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let tap = eventTap
+            lock.unlock()
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+
+        lock.lock()
+        if type == .keyUp, suppressedKeyCodes.remove(keyCode) != nil {
+            lock.unlock()
+            return nil
+        }
+
+        if type == .flagsChanged {
+            var gestureToDeliver: CommandTabGesture?
+            if gestureIsActive, !event.flags.contains(.maskCommand) {
+                gestureIsActive = false
+                gestureToDeliver = .commit
+            }
+            let callback = handler
+            lock.unlock()
+            if let gestureToDeliver {
+                callback?(gestureToDeliver)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type == .keyDown else {
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+
+        if keyCode == 48, event.flags.contains(.maskCommand) {
+            gestureIsActive = true
+            menuSessionActive = false
+            suppressedKeyCodes.insert(keyCode)
+            let gesture: CommandTabGesture = event.flags.contains(.maskShift)
+                ? .cycleBackward
+                : .cycleForward
+            let callback = handler
+            lock.unlock()
+            callback?(gesture)
+            return nil
+        }
+
+        if gestureIsActive {
+            let gesture: CommandTabGesture?
+            switch keyCode {
+            case 53:
+                gestureIsActive = false
+                gesture = .cancel
+            case 12:
+                gesture = .quitSelected
+            case 36, 76:
+                gestureIsActive = false
+                gesture = .commit
+            case 123:
+                gesture = .cycleBackward
+            case 124:
+                gesture = .cycleForward
+            default:
+                gesture = nil
+            }
+
+            guard let gesture else {
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+            suppressedKeyCodes.insert(keyCode)
+            let callback = handler
+            lock.unlock()
+            callback?(gesture)
+            return nil
+        }
+
+        if menuSessionActive {
+            let gesture: CommandTabGesture?
+            switch keyCode {
+            case 53:
+                menuSessionActive = false
+                gesture = .cancel
+            case 36, 76:
+                menuSessionActive = false
+                gesture = .commit
+            case 48:
+                gesture = event.flags.contains(.maskShift)
+                    ? .cycleBackward
+                    : .cycleForward
+            case 123:
+                gesture = .cycleBackward
+            case 124:
+                gesture = .cycleForward
+            case 12 where event.flags.contains(.maskCommand):
+                gesture = .quitSelected
+            default:
+                gesture = nil
+            }
+
+            guard let gesture else {
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+            suppressedKeyCodes.insert(keyCode)
+            let callback = handler
+            lock.unlock()
+            callback?(gesture)
+            return nil
+        }
+
+        lock.unlock()
+        return Unmanaged.passUnretained(event)
+    }
 }
+
+private let sharedCommandTabState = CommandTabTapState()
 
 private func commandTabEventCallback(
     proxy: CGEventTapProxy,
@@ -26,63 +200,7 @@ private func commandTabEventCallback(
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let eventTapReference {
-            CGEvent.tapEnable(tap: eventTapReference, enable: true)
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-
-    if type == .keyUp, suppressedKeyCodes.remove(keyCode) != nil {
-        return nil
-    }
-
-    if type == .flagsChanged {
-        if gestureIsActive, !event.flags.contains(.maskCommand) {
-            gestureIsActive = false
-            deliver(.commit)
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    guard type == .keyDown else {
-        return Unmanaged.passUnretained(event)
-    }
-
-    if keyCode == 48, event.flags.contains(.maskCommand) {
-        gestureIsActive = true
-        suppressedKeyCodes.insert(keyCode)
-        deliver(event.flags.contains(.maskShift) ? .cycleBackward : .cycleForward)
-        return nil
-    }
-
-    guard gestureIsActive else {
-        return Unmanaged.passUnretained(event)
-    }
-
-    switch keyCode {
-    case 53:
-        gestureIsActive = false
-        suppressedKeyCodes.insert(keyCode)
-        deliver(.cancel)
-        return nil
-    case 12:
-        suppressedKeyCodes.insert(keyCode)
-        deliver(.quitSelected)
-        return nil
-    case 123:
-        suppressedKeyCodes.insert(keyCode)
-        deliver(.cycleBackward)
-        return nil
-    case 124:
-        suppressedKeyCodes.insert(keyCode)
-        deliver(.cycleForward)
-        return nil
-    default:
-        return Unmanaged.passUnretained(event)
-    }
+    sharedCommandTabState.handleEvent(type: type, event: event)
 }
 
 @MainActor
@@ -97,7 +215,7 @@ public final class CommandTabMonitor {
 
     public var handler: (@Sendable (CommandTabGesture) -> Void)? {
         didSet {
-            gestureHandler = handler
+            sharedCommandTabState.setHandler(handler)
         }
     }
 
@@ -105,14 +223,19 @@ public final class CommandTabMonitor {
 
     public init() {}
 
+    public func setMenuSessionActive(_ active: Bool) {
+        sharedCommandTabState.setMenuSessionActive(active)
+    }
+
     public func start() throws {
-        guard eventTapReference == nil else { return }
+        guard !sharedCommandTabState.isRunning else { return }
 
         let eventMask =
             (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.tapDisabledByTimeout.rawValue)
+            | (1 << CGEventType.tapDisabledByUserInput.rawValue)
 
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -126,21 +249,19 @@ public final class CommandTabMonitor {
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        eventTapReference = tap
-        eventTapRunLoopSource = source
+        sharedCommandTabState.configureStart(tap: tap, source: source)
 
-        // Window discovery and preview capture run on the main thread. Keeping
-        // the keyboard tap on its own run loop prevents those operations from
-        // delaying interception and allowing the native switcher to appear.
+        // Keeping the keyboard tap on its own run loop prevents any main-thread
+        // UI work from delaying interception and letting the native switcher appear.
         let started = DispatchSemaphore(value: 0)
         let thread = Thread {
-            let runLoop = CFRunLoopGetCurrent()
-            eventTapRunLoop = runLoop
-            if let eventTapRunLoopSource {
-                CFRunLoopAddSource(runLoop, eventTapRunLoopSource, .commonModes)
+            let runLoop = CFRunLoopGetCurrent()!
+            let (tapReference, sourceReference) = sharedCommandTabState.attachRunLoop(runLoop)
+            if let sourceReference {
+                CFRunLoopAddSource(runLoop, sourceReference, .commonModes)
             }
-            if let eventTapReference {
-                CGEvent.tapEnable(tap: eventTapReference, enable: true)
+            if let tapReference {
+                CGEvent.tapEnable(tap: tapReference, enable: true)
             }
             started.signal()
             CFRunLoopRun()
@@ -152,18 +273,14 @@ public final class CommandTabMonitor {
     }
 
     public func stop() {
-        if let eventTapReference {
-            CGEvent.tapEnable(tap: eventTapReference, enable: false)
-            CFMachPortInvalidate(eventTapReference)
+        let (tap, runLoop) = sharedCommandTabState.stopAndClear()
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
-        if let eventTapRunLoop {
-            CFRunLoopStop(eventTapRunLoop)
+        if let runLoop {
+            CFRunLoopStop(runLoop)
         }
         monitorThread = nil
-        eventTapRunLoop = nil
-        eventTapRunLoopSource = nil
-        eventTapReference = nil
-        gestureIsActive = false
-        suppressedKeyCodes.removeAll()
     }
 }

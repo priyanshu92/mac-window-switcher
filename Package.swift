@@ -26,5 +26,9 @@ let package = Package(
             name: "ValidationRunner",
             dependencies: ["AppCore"]
         ),
+        .testTarget(
+            name: "WindowSwitcherTests",
+            dependencies: ["AppCore", "PlatformServices"]
+        ),
     ]
 )

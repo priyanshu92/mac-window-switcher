@@ -56,25 +56,45 @@ public final class UserDefaultsSwitcherSettingsStore: SwitcherSettingsStore, @un
     private let storageKey = "switcherSettings"
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let lock = NSLock()
+    private var cachedData: Data?
+    private var cachedSettings: SwitcherSettings?
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
     public func load() -> SwitcherSettings {
-        guard
-            let data = defaults.data(forKey: storageKey),
-            let settings = try? decoder.decode(SwitcherSettings.self, from: data)
-        else {
-            return .default
+        let data = defaults.data(forKey: storageKey)
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let cachedSettings, cachedData == data {
+            return cachedSettings
         }
+
+        let settings: SwitcherSettings
+        if let data, let decoded = try? decoder.decode(SwitcherSettings.self, from: data) {
+            settings = decoded
+        } else {
+            settings = .default
+        }
+        cachedData = data
+        cachedSettings = settings
         return settings
     }
 
     public func save(_ settings: SwitcherSettings) throws {
-        guard let data = try? encoder.encode(settings) else {
+        let data: Data
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let encoded = try? encoder.encode(settings) else {
             throw SwitcherSettingsStoreError.failedToEncode
         }
+        data = encoded
         defaults.set(data, forKey: storageKey)
+        cachedData = data
+        cachedSettings = settings
     }
 }

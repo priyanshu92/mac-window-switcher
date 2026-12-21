@@ -14,14 +14,20 @@ final class SwitcherController {
     private static let cardSpacing: CGFloat = 12
     private static let panelPadding: CGFloat = 18
     private static let captionHeight: CGFloat = 44
+    private static let commandTabLiveStreamDelayNanoseconds: UInt64 = 250_000_000
 
-    private let windowService: MacWindowService
+    private let windowService: any WindowService
     private let settingsStore: SwitcherSettingsStore
+    private let liveStreamManager: LiveWindowStreamManager
     private let viewModel = SwitcherViewModel()
     private let panel: NSPanel
     private var hostingController: NSHostingController<SwitcherView>!
     private var liveRefreshTimer: Timer?
-    private var activityTrackingTimer: Timer?
+    private var asyncRefreshTask: Task<Void, Never>?
+    private var selectedPreviewRefreshTask: Task<Void, Never>?
+    private var liveStreamStartTask: Task<Void, Never>?
+    private var menuOutsideClickMonitor: Any?
+    private var menuLocalKeyMonitor: Any?
     private var lastObservedActiveWindowIdentifier: String?
     private var sessionScreen: NSScreen?
     private var sessionOriginWindowIdentifier: String?
@@ -30,10 +36,21 @@ final class SwitcherController {
     private var suppressedDockWindowIdentifiers: Set<String> = []
     private var cachedGlobalWindows: [SwitchableWindow] = []
     private var windowSwitchRecency = WindowSwitchRecency()
+    private var sessionToken: UInt64 = 0
+    private var isMenuSession = false
+    private var isLiveStreamingGlobal = false
 
-    init(windowService: MacWindowService, settingsStore: SwitcherSettingsStore) {
+    var onMenuSessionChanged: ((Bool) -> Void)?
+    var onDockPreviewVisibilityChanged: ((Bool) -> Void)?
+
+    init(
+        windowService: any WindowService,
+        settingsStore: SwitcherSettingsStore,
+        liveStreamManager: LiveWindowStreamManager = LiveWindowStreamManager()
+    ) {
         self.windowService = windowService
         self.settingsStore = settingsStore
+        self.liveStreamManager = liveStreamManager
 
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 288, height: 306),
@@ -50,6 +67,7 @@ final class SwitcherController {
 
         let view = SwitcherView(
             model: viewModel,
+            liveStreamManager: liveStreamManager,
             onSelect: { [weak self] index in
                 self?.selectAndCommit(index)
             },
@@ -82,20 +100,6 @@ final class SwitcherController {
         }
     }
 
-    func startActivityTracking() {
-        guard activityTrackingTimer == nil else { return }
-
-        observeActiveWindow()
-        let timer = Timer(timeInterval: WindowActivityTracking.interval, repeats: true) {
-            [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.observeActiveWindow()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        activityTrackingTimer = timer
-    }
-
     func observeActiveWindow() {
         guard
             !panel.isVisible,
@@ -108,16 +112,56 @@ final class SwitcherController {
         windowSwitchRecency.recordActivation(identifier)
     }
 
+    func handleApplicationTerminated(processIdentifier: pid_t) {
+        windowService.pruneTerminatedProcess(processIdentifier)
+        cachedGlobalWindows.removeAll { $0.processIdentifier == processIdentifier }
+        if dockProcessIdentifier == processIdentifier {
+            cancel()
+        }
+    }
+
+    func warmCacheInBackground() {
+        let settings = settingsStore.load()
+        Task { @MainActor [weak self] in
+            guard let self, !self.panel.isVisible else { return }
+            let discovered = await self.windowService.discoverWindowsAsync(
+                includeMinimized: settings.includeMinimizedWindows,
+                processIdentifier: nil,
+                refreshPreviews: false,
+                previewRefreshLimit: nil
+            )
+            guard !self.panel.isVisible else { return }
+            self.cachedGlobalWindows = discovered
+            _ = self.windowSwitchRecency.reconcile(
+                discoveredWindowIdentifiers: discovered.map(\.id),
+                currentWindowIdentifier: self.windowService.focusedWindowIdentifier(in: discovered),
+                minimizedWindowIdentifiers: Set(
+                    discovered.lazy.filter(\.isMinimized).map(\.id)
+                )
+            )
+        }
+    }
+
     func showForMenu() {
-        prepareSession()
-        loadWindows(preservingSelection: false)
+        prepareSession(menuSession: true)
+        loadWindowsSync(
+            preservingSelection: false,
+            refreshCachedPreviews: false
+        )
         viewModel.selectedIndex = 0
         showPanel()
+        installMenuDismissMonitors()
+        scheduleAsyncPreviewRefresh(bestResolution: true)
+        isLiveStreamingGlobal = true
+        syncLiveStreams()
     }
 
     func showDockWindows(processIdentifier: pid_t) -> Bool {
         prepareDockSession(processIdentifier: processIdentifier)
-        loadWindows(preservingSelection: false)
+        loadWindowsSync(
+            preservingSelection: false,
+            refreshCachedPreviews: false
+        )
         guard !viewModel.windows.isEmpty else {
             cancel()
             return false
@@ -125,12 +169,17 @@ final class SwitcherController {
 
         viewModel.selectedIndex = -1
         showPanel()
+        syncLiveStreams()
+        scheduleAsyncPreviewRefresh(bestResolution: false, onlyMinimized: true)
         return true
     }
 
     func handleDockClick(processIdentifier: pid_t) -> DockClickResult {
         prepareDockSession(processIdentifier: processIdentifier)
-        loadWindows(preservingSelection: false)
+        loadWindowsSync(
+            preservingSelection: false,
+            refreshCachedPreviews: false
+        )
 
         switch viewModel.windows.count {
         case 0:
@@ -145,6 +194,8 @@ final class SwitcherController {
         default:
             viewModel.selectedIndex = -1
             showPanel()
+            syncLiveStreams()
+            scheduleAsyncPreviewRefresh(bestResolution: false, onlyMinimized: true)
             return .presentedWindows
         }
     }
@@ -168,11 +219,28 @@ final class SwitcherController {
     }
 
     private func clearSession() {
+        sessionToken &+= 1
         stopLiveUpdates()
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = nil
+        selectedPreviewRefreshTask?.cancel()
+        selectedPreviewRefreshTask = nil
+        liveStreamStartTask?.cancel()
+        liveStreamStartTask = nil
+        liveStreamManager.stopAll()
+        removeMenuDismissMonitors()
+        if isMenuSession {
+            isMenuSession = false
+            onMenuSessionChanged?(false)
+        }
+        isLiveStreamingGlobal = false
         panel.orderOut(nil)
         viewModel.windows = []
+        viewModel.hoveredIndex = nil
+        viewModel.needsVerticalScroll = false
         sessionScreen = nil
         sessionOriginWindowIdentifier = nil
+        let hadDockPreview = dockProcessIdentifier != nil
         dockProcessIdentifier = nil
         dockAnchorPoint = nil
         suppressedDockWindowIdentifiers.removeAll()
@@ -180,6 +248,9 @@ final class SwitcherController {
         viewModel.showsCloseButtons = false
         hostingController.view.layer?.masksToBounds = true
         panel.hasShadow = true
+        if hadDockPreview {
+            onDockPreviewVisibilityChanged?(false)
+        }
     }
 
     private func cycle(by offset: Int) {
@@ -188,10 +259,13 @@ final class SwitcherController {
         }
 
         if !panel.isVisible {
-            prepareSession()
-            loadWindows(
+            prepareSession(menuSession: false)
+            // Open immediately using cached downscaled previews (capturing only
+            // newly discovered windows), then refresh all thumbnails asynchronously
+            // off the main thread so Command-Tab appears without stall.
+            loadWindowsSync(
                 preservingSelection: false,
-                isOpeningSwitcher: true
+                refreshCachedPreviews: false
             )
             guard !viewModel.windows.isEmpty else {
                 showPanel()
@@ -204,6 +278,13 @@ final class SwitcherController {
                 movingForward: offset > 0
             )
             showPanel()
+            if InitialWindowDiscovery.shouldRefreshPreviews(
+                hasCachedWindows: !cachedGlobalWindows.isEmpty,
+                isOpeningSwitcher: true
+            ) {
+                scheduleAsyncPreviewRefresh(bestResolution: true)
+            }
+            scheduleDelayedGlobalLiveStreams()
             return
         }
 
@@ -211,32 +292,182 @@ final class SwitcherController {
         viewModel.selectedIndex = (
             viewModel.selectedIndex + offset + viewModel.windows.count
         ) % viewModel.windows.count
-        refreshSelectedPreview()
+        refreshSelectedPreviewAsync()
     }
 
-    private func loadWindows(
+    private func loadWindowsSync(
         preservingSelection: Bool,
-        isOpeningSwitcher: Bool = false
+        refreshCachedPreviews: Bool
     ) {
         let selectedIdentifier = preservingSelection ? viewModel.selectedWindow?.id : nil
         let settings = settingsStore.load()
         viewModel.showWindowTitles = settings.showWindowTitles
-        let shouldRefreshPreviews =
-            panel.isVisible
-            || dockProcessIdentifier != nil
-            || InitialWindowDiscovery.shouldRefreshPreviews(
-                hasCachedWindows: !cachedGlobalWindows.isEmpty,
-                isOpeningSwitcher: isOpeningSwitcher
-            )
         let discoveredWindows = windowService.discoverWindows(
             includeMinimized: settings.includeMinimizedWindows,
             processIdentifier: dockProcessIdentifier,
-            refreshPreviews: shouldRefreshPreviews,
+            refreshPreviews: refreshCachedPreviews,
             previewRefreshLimit:
                 panel.isVisible && dockProcessIdentifier == nil ? 4 : nil
         )
+        applyDiscoveredWindows(
+            discoveredWindows,
+            selectedIdentifier: selectedIdentifier
+        )
+    }
+
+    private func loadWindowsAsync(preservingSelection: Bool) {
+        let token = sessionToken
+        let targetDockPID = dockProcessIdentifier
+        let selectedIdentifier = preservingSelection ? viewModel.selectedWindow?.id : nil
+        let settings = settingsStore.load()
+        viewModel.showWindowTitles = settings.showWindowTitles
+
+        // When live 60fps SCStream video is active for Dock or sustained Command-Tab,
+        // avoid redundant static thumbnail recaptures during structural refreshes.
+        let shouldRefreshCachedPreviews = targetDockPID == nil && !isLiveStreamingGlobal
+        let refreshLimit: Int? = panel.isVisible && targetDockPID == nil ? 4 : nil
+
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let discoveredWindows = await self.windowService.discoverWindowsAsync(
+                includeMinimized: settings.includeMinimizedWindows,
+                processIdentifier: targetDockPID,
+                refreshPreviews: shouldRefreshCachedPreviews,
+                previewRefreshLimit: refreshLimit
+            )
+            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+                return
+            }
+            self.applyDiscoveredWindows(
+                discoveredWindows,
+                selectedIdentifier: selectedIdentifier
+            )
+            if self.dockProcessIdentifier != nil || self.isLiveStreamingGlobal {
+                self.syncLiveStreams()
+            }
+        }
+    }
+
+    private func scheduleAsyncPreviewRefresh(
+        bestResolution: Bool,
+        onlyMinimized: Bool = false
+    ) {
+        let token = sessionToken
+        let targets = onlyMinimized
+            ? viewModel.windows.filter(\.isMinimized)
+            : viewModel.windows
+        guard !targets.isEmpty else { return }
+
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let updatedPreviews = await self.windowService.refreshPreviewsAsync(
+                for: targets,
+                bestResolution: bestResolution
+            )
+            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+                return
+            }
+            for window in self.viewModel.windows {
+                if
+                    let windowID = window.windowIdentifier,
+                    let image = updatedPreviews[windowID]
+                {
+                    window.preview = image
+                }
+            }
+        }
+    }
+
+    private func refreshSelectedPreviewAsync() {
+        guard !isLiveStreamingGlobal, let selected = viewModel.selectedWindow else { return }
+        let token = sessionToken
+
+        selectedPreviewRefreshTask?.cancel()
+        selectedPreviewRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let updated = await self.windowService.refreshPreviewsAsync(
+                for: [selected],
+                bestResolution: true
+            )
+            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+                return
+            }
+            if
+                let windowID = selected.windowIdentifier,
+                let image = updated[windowID]
+            {
+                selected.preview = image
+            }
+        }
+    }
+
+    private func scheduleDelayedGlobalLiveStreams() {
+        let token = sessionToken
+        liveStreamStartTask?.cancel()
+        liveStreamStartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.commandTabLiveStreamDelayNanoseconds)
+            guard
+                !Task.isCancelled,
+                let self,
+                self.sessionToken == token,
+                self.panel.isVisible,
+                self.dockProcessIdentifier == nil
+            else {
+                return
+            }
+            self.isLiveStreamingGlobal = true
+            self.syncLiveStreams()
+        }
+    }
+
+    private func syncLiveStreams() {
+        guard panel.isVisible else {
+            liveStreamManager.stopAll()
+            return
+        }
+
+        let backingScale = sessionScreen?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        let contentHeightPoints = dockProcessIdentifier != nil
+            ? max(1, viewModel.previewHeight - DockWindowPreviewLayout.bottomChrome)
+            : max(1, viewModel.previewHeight)
+
+        let requests: [LiveStreamRequest] = viewModel.windows.compactMap { window in
+            guard !window.isMinimized, let windowID = window.windowIdentifier else {
+                return nil
+            }
+            let widthPoints = dockProcessIdentifier != nil
+                ? DockWindowPreviewLayout.cardWidth(
+                    windowSize: window.bounds.size,
+                    previewHeight: viewModel.previewHeight
+                ) - DockWindowPreviewLayout.horizontalChrome
+                : viewModel.cardWidth
+            return LiveStreamRequest(
+                windowIdentifier: windowID,
+                targetPixelSize: CGSize(
+                    width: max(1, widthPoints) * backingScale,
+                    height: contentHeightPoints * backingScale
+                )
+            )
+        }
+        liveStreamManager.syncStreams(for: requests)
+    }
+
+    private func applyDiscoveredWindows(
+        _ discoveredWindows: [SwitchableWindow],
+        selectedIdentifier: String?
+    ) {
+        let previousIDs = viewModel.windows.map(\.id)
+        let previousBounds = viewModel.windows.map(\.bounds)
+        let existingByID = Dictionary(
+            uniqueKeysWithValues: viewModel.windows.map { ($0.id, $0) }
+        )
+
         if dockProcessIdentifier != nil {
-            let discoveredIdentifiers = discoveredWindows.map(\.id)
+            let discoveredIdentifiers = Set(discoveredWindows.map(\.id))
             suppressedDockWindowIdentifiers = suppressedDockWindowIdentifiers.filter {
                 discoveredIdentifiers.contains($0)
             }
@@ -266,43 +497,36 @@ final class SwitcherController {
                 previouslyDisplayedIdentifiers: viewModel.windows.map(\.id),
                 creationOrderedIdentifiers: creationOrderedIdentifiers
             )
-            viewModel.windows = orderedIdentifiers.compactMap {
-                windowsByIdentifier[$0]
+            let nextWindows: [SwitchableWindow] = orderedIdentifiers.compactMap { id in
+                guard let discovered = windowsByIdentifier[id] else { return nil }
+                if let existing = existingByID[id] {
+                    existing.update(from: discovered)
+                    return existing
+                }
+                return discovered
+            }
+            if nextWindows.map(\.id) != previousIDs {
+                viewModel.windows = nextWindows
             }
             updateSelection(selectedIdentifier: selectedIdentifier)
-            if panel.isVisible {
+            if
+                panel.isVisible,
+                nextWindows.map(\.id) != previousIDs
+                    || nextWindows.map(\.bounds) != previousBounds
+            {
                 sizeAndPositionPanel()
             }
             return
         }
 
         cachedGlobalWindows = discoveredWindows
-        applyGlobalWindows(
-            discoveredWindows,
-            selectedIdentifier: selectedIdentifier
-        )
-
-        if panel.isVisible {
-            sizeAndPositionPanel()
-        }
-    }
-
-    private func applyGlobalWindows(
-        _ discoveredWindows: [SwitchableWindow],
-        selectedIdentifier: String?
-    ) {
         let windowsByIdentifier = Dictionary(
             uniqueKeysWithValues: discoveredWindows.map { ($0.id, $0) }
         )
         let discoveredIdentifiers = discoveredWindows.map(\.id)
-        let currentIdentifier: String?
-        if dockProcessIdentifier != nil {
-            currentIdentifier = nil
-        } else {
-            currentIdentifier = panel.isVisible
-                ? sessionOriginWindowIdentifier
-                : windowService.focusedWindowIdentifier(in: discoveredWindows)
-        }
+        let currentIdentifier = panel.isVisible
+            ? sessionOriginWindowIdentifier
+            : windowService.focusedWindowIdentifier(in: discoveredWindows)
         let orderedIdentifiers = windowSwitchRecency.reconcile(
             discoveredWindowIdentifiers: discoveredIdentifiers,
             currentWindowIdentifier: currentIdentifier,
@@ -310,10 +534,23 @@ final class SwitcherController {
                 discoveredWindows.lazy.filter(\.isMinimized).map(\.id)
             )
         )
-        viewModel.windows = orderedIdentifiers
-            .compactMap { windowsByIdentifier[$0] }
+        let nextWindows: [SwitchableWindow] = orderedIdentifiers.compactMap { id in
+            guard let discovered = windowsByIdentifier[id] else { return nil }
+            if let existing = existingByID[id] {
+                existing.update(from: discovered)
+                return existing
+            }
+            return discovered
+        }
+        if nextWindows.map(\.id) != previousIDs {
+            viewModel.windows = nextWindows
+        }
 
         updateSelection(selectedIdentifier: selectedIdentifier)
+
+        if panel.isVisible, nextWindows.map(\.id) != previousIDs {
+            sizeAndPositionPanel()
+        }
     }
 
     private func updateSelection(selectedIdentifier: String?) {
@@ -322,6 +559,8 @@ final class SwitcherController {
             let updatedIndex = viewModel.windows.firstIndex(where: { $0.id == selectedIdentifier })
         {
             viewModel.selectedIndex = updatedIndex
+        } else if dockProcessIdentifier != nil {
+            viewModel.selectedIndex = -1
         } else {
             viewModel.selectedIndex = min(
                 viewModel.selectedIndex,
@@ -333,6 +572,9 @@ final class SwitcherController {
     private func showPanel() {
         sizeAndPositionPanel()
         panel.orderFrontRegardless()
+        if dockProcessIdentifier != nil {
+            onDockPreviewVisibilityChanged?(true)
+        }
         startLiveUpdates()
     }
 
@@ -388,6 +630,7 @@ final class SwitcherController {
             viewModel.columnCount = windowCount
             viewModel.cardWidth = cardWidths.first ?? 200
             viewModel.previewHeight = dockPreviewHeight
+            viewModel.needsVerticalScroll = false
 
             let origin = dockPanelOrigin(
                 panelSize: NSSize(width: width, height: panelHeight),
@@ -395,19 +638,23 @@ final class SwitcherController {
                 screenFrame: screen?.frame ?? visibleFrame,
                 visibleFrame: visibleFrame
             )
-            panel.setFrame(
-                NSRect(
-                    origin: origin,
-                    size: NSSize(width: width, height: panelHeight)
-                ),
-                display: true
+            let frame = NSRect(
+                origin: origin,
+                size: NSSize(width: width, height: panelHeight)
             )
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().setFrame(frame, display: true)
+                }
+            } else {
+                panel.setFrame(frame, display: true)
+            }
             return
         }
 
-        var cardWidth = dockProcessIdentifier == nil
-            ? min(300, max(210, visibleFrame.width / 5.5))
-            : min(228, max(172, visibleFrame.width / 7.5))
+        var cardWidth = min(300, max(210, visibleFrame.width / 5.5))
         var previewHeight = cardWidth / screenAspectRatio
         var columnCount = 1
         var rowCount = 1
@@ -436,27 +683,23 @@ final class SwitcherController {
             cardWidth -= 8
         } while true
 
+        let needsScroll = panelHeight > availableHeight
+        if needsScroll {
+            panelHeight = availableHeight
+        }
+
         viewModel.columnCount = columnCount
         viewModel.cardWidth = cardWidth
         viewModel.previewHeight = previewHeight
+        viewModel.needsVerticalScroll = needsScroll
 
         let width = panelPadding * 2
             + CGFloat(columnCount) * cardWidth
             + CGFloat(max(columnCount - 1, 0)) * cardSpacing
-        let origin: NSPoint
-        if let dockAnchorPoint {
-            origin = dockPanelOrigin(
-                panelSize: NSSize(width: width, height: panelHeight),
-                anchorPoint: dockAnchorPoint,
-                screenFrame: screen?.frame ?? visibleFrame,
-                visibleFrame: visibleFrame
-            )
-        } else {
-            origin = NSPoint(
-                x: visibleFrame.midX - width / 2,
-                y: visibleFrame.midY - panelHeight / 2
-            )
-        }
+        let origin = NSPoint(
+            x: visibleFrame.midX - width / 2,
+            y: visibleFrame.midY - panelHeight / 2
+        )
         let frame = NSRect(
             origin: origin,
             size: NSSize(width: width, height: panelHeight)
@@ -494,21 +737,16 @@ final class SwitcherController {
         windowService.quitApplication(owning: selected)
     }
 
-    private func refreshSelectedPreview() {
-        guard let selected = viewModel.selectedWindow else { return }
-        windowService.refreshPreview(for: selected)
-        viewModel.windows = viewModel.windows
-    }
-
     private func startLiveUpdates() {
         guard liveRefreshTimer == nil else { return }
 
         let timer = Timer(timeInterval: WindowLiveRefresh.interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.panel.isVisible else { return }
-                self.loadWindows(preservingSelection: true)
+                self.loadWindowsAsync(preservingSelection: true)
             }
         }
+        timer.tolerance = WindowLiveRefresh.interval * 0.2
         RunLoop.main.add(timer, forMode: .common)
         liveRefreshTimer = timer
     }
@@ -518,32 +756,121 @@ final class SwitcherController {
         liveRefreshTimer = nil
     }
 
-    private func prepareSession() {
+    private func prepareSession(menuSession: Bool) {
+        sessionToken &+= 1
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = nil
+        selectedPreviewRefreshTask?.cancel()
+        selectedPreviewRefreshTask = nil
+        liveStreamStartTask?.cancel()
+        liveStreamStartTask = nil
+        liveStreamManager.stopAll()
+        removeMenuDismissMonitors()
+
         sessionScreen = screenContainingPointer()
         dockProcessIdentifier = nil
         dockAnchorPoint = nil
+        isLiveStreamingGlobal = false
         viewModel.isDockPreview = false
         viewModel.showsCloseButtons = false
+        viewModel.hoveredIndex = nil
+        viewModel.needsVerticalScroll = false
         hostingController.view.layer?.masksToBounds = true
         panel.hasShadow = true
         suppressedDockWindowIdentifiers.removeAll()
+
+        if isMenuSession != menuSession {
+            isMenuSession = menuSession
+            onMenuSessionChanged?(menuSession)
+        }
     }
 
     private func prepareDockSession(processIdentifier: pid_t) {
+        sessionToken &+= 1
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = nil
+        selectedPreviewRefreshTask?.cancel()
+        selectedPreviewRefreshTask = nil
+        liveStreamStartTask?.cancel()
+        liveStreamStartTask = nil
+        removeMenuDismissMonitors()
+        if isMenuSession {
+            isMenuSession = false
+            onMenuSessionChanged?(false)
+        }
+
         if
             let dockProcessIdentifier,
             dockProcessIdentifier != processIdentifier
         {
             suppressedDockWindowIdentifiers.removeAll()
+            liveStreamManager.stopAll()
         }
         sessionScreen = screenContainingPointer()
         sessionOriginWindowIdentifier = nil
         dockProcessIdentifier = processIdentifier
         dockAnchorPoint = NSEvent.mouseLocation
+        isLiveStreamingGlobal = false
         viewModel.isDockPreview = true
         viewModel.showsCloseButtons = true
+        viewModel.hoveredIndex = nil
+        viewModel.needsVerticalScroll = false
         hostingController.view.layer?.masksToBounds = false
         panel.hasShadow = false
+    }
+
+    private func installMenuDismissMonitors() {
+        removeMenuDismissMonitors()
+
+        menuOutsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible, self.isMenuSession else { return }
+                if !self.panel.frame.contains(NSEvent.mouseLocation) {
+                    self.cancel()
+                }
+            }
+        }
+
+        menuLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown
+        ) { [weak self] event in
+            guard let self, self.panel.isVisible, self.isMenuSession else {
+                return event
+            }
+            switch event.keyCode {
+            case 53:
+                self.cancel()
+                return nil
+            case 36, 76:
+                self.commit()
+                return nil
+            case 123:
+                self.cycle(by: -1)
+                return nil
+            case 124:
+                self.cycle(by: 1)
+                return nil
+            case 48:
+                let backward = event.modifierFlags.contains(.shift)
+                self.cycle(by: backward ? -1 : 1)
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeMenuDismissMonitors() {
+        if let menuOutsideClickMonitor {
+            NSEvent.removeMonitor(menuOutsideClickMonitor)
+        }
+        menuOutsideClickMonitor = nil
+        if let menuLocalKeyMonitor {
+            NSEvent.removeMonitor(menuLocalKeyMonitor)
+        }
+        menuLocalKeyMonitor = nil
     }
 
     private func closeDockWindow(at index: Int) {
@@ -554,23 +881,42 @@ final class SwitcherController {
             return
         }
 
+        let token = sessionToken
         let window = viewModel.windows[index]
         suppressedDockWindowIdentifiers.insert(window.id)
         stopLiveUpdates()
         _ = withAnimation(.easeOut(duration: 0.14)) {
             viewModel.windows.remove(at: index)
         }
+        syncLiveStreams()
         if !viewModel.windows.isEmpty {
             sizeAndPositionPanel(animated: true)
         }
         windowService.close(window)
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 180_000_000)
-            guard let self, self.dockProcessIdentifier != nil else { return }
-            self.loadWindows(preservingSelection: false)
+            guard
+                let self,
+                self.sessionToken == token,
+                self.dockProcessIdentifier != nil
+            else {
+                return
+            }
+            let settings = self.settingsStore.load()
+            let discovered = await self.windowService.discoverWindowsAsync(
+                includeMinimized: settings.includeMinimizedWindows,
+                processIdentifier: self.dockProcessIdentifier,
+                refreshPreviews: false,
+                previewRefreshLimit: nil
+            )
+            guard self.sessionToken == token, self.dockProcessIdentifier != nil else {
+                return
+            }
+            self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
             if self.viewModel.windows.isEmpty {
                 self.cancel()
             } else {
+                self.syncLiveStreams()
                 self.startLiveUpdates()
             }
         }

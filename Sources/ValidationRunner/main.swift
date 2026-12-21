@@ -22,6 +22,8 @@ enum ValidationRunner {
         validateWindowPreviewLayout()
         validateDockWindowPreviewLayout()
         validateDockPointerInteraction()
+        validateDockEdgeFilter()
+        validatePreviewDimensions()
         validateLaunchAtStartupAvailability()
         validateWindowApplicationEligibility()
         validateAccessoryWindowScanCache()
@@ -267,6 +269,61 @@ enum ValidationRunner {
                 contextMenuActive: true
             ),
             "Native Dock menu clicks must bypass Accessibility hit-testing"
+        )
+        expect(
+            DockPointerInteraction.shouldClearContextMenu(
+                keyCode: 53,
+                contextMenuActive: true
+            ),
+            "Escape should clear an active native Dock context menu state"
+        )
+    }
+
+    private static func validateDockEdgeFilter() {
+        let screens = [CGRect(x: 0, y: 0, width: 1512, height: 982)]
+        expect(
+            DockEdgeFilter.isNearPossibleDockEdge(
+                point: CGPoint(x: 750, y: 940),
+                screenFrames: screens,
+                origin: .topLeft
+            ),
+            "Bottom-edge clicks in CG coordinates should be treated as potential Dock hits"
+        )
+        expect(
+            !DockEdgeFilter.isNearPossibleDockEdge(
+                point: CGPoint(x: 750, y: 500),
+                screenFrames: screens,
+                origin: .topLeft
+            ),
+            "Center-screen clicks should bypass Dock Accessibility hit-testing"
+        )
+        expect(
+            !DockEdgeFilter.isNearPossibleDockEdge(
+                point: CGPoint(x: 750, y: 12),
+                screenFrames: screens,
+                origin: .topLeft
+            ),
+            "Menu bar clicks should bypass Dock Accessibility hit-testing"
+        )
+    }
+
+    private static func validatePreviewDimensions() {
+        let scaled = PreviewDimensions.thumbnailPixelSize(
+            sourceSize: CGSize(width: 3024, height: 1964),
+            maxPixelWidth: 640,
+            maxPixelHeight: 440
+        )
+        expect(
+            scaled.width <= 640 && scaled.height <= 440,
+            "Retina window captures should downscale to card preview dimensions"
+        )
+        let stream = PreviewDimensions.streamPixelSize(
+            windowSize: CGSize(width: 1920, height: 1080),
+            targetHeight: 240
+        )
+        expect(
+            stream.width % 2 == 0 && stream.height % 2 == 0 && stream.height == 240,
+            "Live stream dimensions should be even and match window aspect ratio"
         )
     }
 

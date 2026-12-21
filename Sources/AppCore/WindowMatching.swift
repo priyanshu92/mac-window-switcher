@@ -380,6 +380,15 @@ public enum DockPointerInteraction {
     ) -> Bool {
         !contextMenuActive
     }
+
+    public static func shouldClearContextMenu(
+        keyCode: Int64,
+        contextMenuActive: Bool
+    ) -> Bool {
+        // Pressing Escape (keyCode 53) dismisses a native Dock context menu without
+        // producing a mouse-down event.
+        contextMenuActive && keyCode == 53
+    }
 }
 
 public enum LaunchAtStartupAvailability {

@@ -7,12 +7,14 @@ import SwiftUI
 final class SwitcherViewModel: ObservableObject {
     @Published var windows: [SwitchableWindow] = []
     @Published var selectedIndex = 0
+    @Published var hoveredIndex: Int?
     @Published var showWindowTitles = true
     @Published var columnCount = 1
     @Published var cardWidth: CGFloat = 252
     @Published var previewHeight: CGFloat = 142
     @Published var isDockPreview = false
     @Published var showsCloseButtons = false
+    @Published var needsVerticalScroll = false
 
     var selectedWindow: SwitchableWindow? {
         windows.indices.contains(selectedIndex) ? windows[selectedIndex] : nil
@@ -23,6 +25,7 @@ struct SwitcherView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @ObservedObject var model: SwitcherViewModel
+    let liveStreamManager: LiveWindowStreamManager?
     let onSelect: (Int) -> Void
     let onHover: (Int?) -> Void
     let onClose: (Int) -> Void
@@ -66,35 +69,42 @@ struct SwitcherView: View {
                     y: 3
                 )
                 .padding(DockWindowPreviewLayout.panelPadding)
-            } else {
-                LazyVGrid(
-                    columns: Array(
-                        repeating: GridItem(
-                            .fixed(model.cardWidth),
-                            spacing: model.isDockPreview ? 8 : 12
-                        ),
-                        count: model.columnCount
-                    ),
-                    spacing: model.isDockPreview ? 8 : 12
-                ) {
-                    ForEach(Array(model.windows.enumerated()), id: \.element.id) { index, window in
-                        windowCard(
-                            window: window,
-                            index: index,
-                            cardWidth: model.cardWidth
-                        )
-                    }
+            } else if model.needsVerticalScroll {
+                ScrollView(.vertical, showsIndicators: false) {
+                    windowGrid
                 }
-                .padding(18)
+            } else {
+                windowGrid
             }
         }
-
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if !model.isDockPreview {
                 backdrop
             }
         }
+    }
+
+    private var windowGrid: some View {
+        LazyVGrid(
+            columns: Array(
+                repeating: GridItem(
+                    .fixed(model.cardWidth),
+                    spacing: 12
+                ),
+                count: model.columnCount
+            ),
+            spacing: 12
+        ) {
+            ForEach(Array(model.windows.enumerated()), id: \.element.id) { index, window in
+                windowCard(
+                    window: window,
+                    index: index,
+                    cardWidth: model.cardWidth
+                )
+            }
+        }
+        .padding(18)
     }
 
     private func windowCard(
@@ -105,12 +115,19 @@ struct SwitcherView: View {
         WindowCard(
             window: window,
             isSelected: index == model.selectedIndex,
+            isHovered: index == model.hoveredIndex,
             cardWidth: cardWidth,
             previewHeight: model.previewHeight,
             showWindowTitle: model.showWindowTitles,
             isDockPreview: model.isDockPreview,
             showsCloseButton: model.showsCloseButtons,
+            liveStreamManager: liveStreamManager,
             onHover: { hovering in
+                if hovering {
+                    model.hoveredIndex = index
+                } else if model.hoveredIndex == index {
+                    model.hoveredIndex = nil
+                }
                 onHover(hovering ? index : nil)
             },
             onClose: { onClose(index) }
@@ -157,20 +174,17 @@ struct SwitcherView: View {
 private struct WindowCard: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    let window: SwitchableWindow
+    @ObservedObject var window: SwitchableWindow
     let isSelected: Bool
+    let isHovered: Bool
     let cardWidth: CGFloat
     let previewHeight: CGFloat
     let showWindowTitle: Bool
     let isDockPreview: Bool
     let showsCloseButton: Bool
+    let liveStreamManager: LiveWindowStreamManager?
     let onHover: (Bool) -> Void
     let onClose: () -> Void
-    @State private var isHovered = false
-
-    private var isHighlighted: Bool {
-        isSelected || isHovered
-    }
 
     private var dockCardBackground: Color {
         if colorScheme == .dark {
@@ -195,8 +209,19 @@ private struct WindowCard: View {
         isDockPreview ? DockWindowPreviewLayout.captionHeight : 44
     }
 
+    private var shouldFitPreview: Bool {
+        let referenceSize = window.preview?.size ?? window.bounds.size
+        return WindowPreviewLayout.shouldFit(
+            windowBounds: CGRect(origin: .zero, size: referenceSize),
+            previewSize: CGSize(
+                width: displayedPreviewWidth,
+                height: displayedPreviewHeight
+            )
+        )
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let baseCard = VStack(spacing: 0) {
             HStack(spacing: 9) {
                 if showsCloseButton {
                     Button(action: onClose) {
@@ -252,60 +277,76 @@ private struct WindowCard: View {
                 }
         }
         .clipShape(
-                RoundedRectangle(
-                    cornerRadius: isDockPreview ? 4 : 0,
-                    style: .continuous
-                )
+            RoundedRectangle(
+                cornerRadius: isDockPreview ? 4 : 0,
+                style: .continuous
+            )
         )
         .padding(.horizontal, isDockPreview ? 8 : 0)
         .padding(.bottom, isDockPreview ? 8 : 0)
-            .frame(width: cardWidth, height: previewHeight + captionHeight)
-                .background(
-                    isDockPreview
-                        ? dockCardBackground
-                        : .black.opacity(0.28)
-                )
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: isDockPreview ? 0 : 16,
-                    style: .continuous
-                )
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
-                    !isDockPreview && isHighlighted
-                        ? Color(nsColor: .controlAccentColor)
-                        : isDockPreview ? .clear : .white.opacity(0.12),
-                    lineWidth: !isDockPreview && isHighlighted ? 4 : 1
-                )
+        .frame(width: cardWidth, height: previewHeight + captionHeight)
+        .background(
+            isDockPreview
+                ? dockCardBackground
+                : .black.opacity(0.28)
+        )
+
+        Group {
+            if isDockPreview {
+                baseCard
+            } else {
+                baseCard
+                    .clipShape(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(
+                                isSelected
+                                    ? Color(nsColor: .controlAccentColor)
+                                    : isHovered ? .white.opacity(0.36) : .white.opacity(0.12),
+                                lineWidth: isSelected ? 4 : 1
+                            )
+                    }
+                    .shadow(
+                        color: .black.opacity(isSelected ? 0.35 : 0.18),
+                        radius: 12,
+                        y: 7
+                    )
             }
-            .shadow(
-                color: isDockPreview
-                    ? .clear
-                    : .black.opacity(isHighlighted ? 0.35 : 0.18),
-                radius: isDockPreview
-                    ? DockWindowPreviewLayout.shadowRadius
-                    : 12,
-                y: isDockPreview ? 3 : 7
-            )
-            .onHover {
-                isHovered = $0
-                onHover($0)
-            }
-            .accessibilityLabel("\(window.appName), \(window.windowTitle)")
+        }
+        .onHover { onHover($0) }
+        .accessibilityLabel("\(window.appName), \(window.windowTitle)")
     }
 
     @ViewBuilder
     private var preview: some View {
-        if let image = window.preview {
-            if WindowPreviewLayout.shouldFit(
-                windowBounds: CGRect(origin: .zero, size: image.size),
-                previewSize: CGSize(
+        ZStack {
+            staticPreview
+                .frame(
                     width: displayedPreviewWidth,
                     height: displayedPreviewHeight
                 )
-            ) {
+
+            if !window.isMinimized, window.windowIdentifier != nil, liveStreamManager != nil {
+                LivePreviewSurfaceView(
+                    windowIdentifier: window.windowIdentifier,
+                    shouldFit: shouldFitPreview,
+                    streamManager: liveStreamManager
+                )
+                .frame(
+                    width: displayedPreviewWidth,
+                    height: displayedPreviewHeight
+                )
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var staticPreview: some View {
+        if let image = window.preview {
+            if shouldFitPreview {
                 ZStack(alignment: .top) {
                     Image(nsImage: image)
                         .resizable()

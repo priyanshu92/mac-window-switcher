@@ -18,10 +18,160 @@ public enum DockInteractionEvent: Equatable, Sendable {
     case contextMenu
 }
 
-nonisolated(unsafe) private var dockInteractionHandler:
-    (@Sendable (DockInteractionEvent) -> Void)?
-nonisolated(unsafe) private var dockEventTapReference: CFMachPort?
-nonisolated(unsafe) private var dockContextMenuActive = false
+private final class DockTapState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (DockInteractionEvent) -> Void)?
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: CFRunLoop?
+    private var contextMenuActive = false
+    private var cgScreenFrames: [CGRect] = []
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return eventTap != nil
+    }
+
+    var isContextMenuActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return contextMenuActive
+    }
+
+    func setHandler(_ handler: (@Sendable (DockInteractionEvent) -> Void)?) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func setContextMenuActive(_ active: Bool) {
+        lock.lock()
+        contextMenuActive = active
+        lock.unlock()
+    }
+
+    func updateScreenFrames(_ frames: [CGRect]) {
+        lock.lock()
+        cgScreenFrames = frames
+        lock.unlock()
+    }
+
+    func configureStart(tap: CFMachPort, source: CFRunLoopSource?) {
+        lock.lock()
+        eventTap = tap
+        runLoopSource = source
+        lock.unlock()
+    }
+
+    func attachRunLoop(_ runLoop: CFRunLoop) -> (CFMachPort?, CFRunLoopSource?) {
+        lock.lock()
+        self.runLoop = runLoop
+        let result = (eventTap, runLoopSource)
+        lock.unlock()
+        return result
+    }
+
+    func stopAndClear() -> (CFMachPort?, CFRunLoop?) {
+        lock.lock()
+        let tap = eventTap
+        let currentRunLoop = runLoop
+        eventTap = nil
+        runLoopSource = nil
+        runLoop = nil
+        contextMenuActive = false
+        lock.unlock()
+        return (tap, currentRunLoop)
+    }
+
+    func handleEvent(
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            lock.lock()
+            let tap = eventTap
+            lock.unlock()
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            lock.lock()
+            if DockPointerInteraction.shouldClearContextMenu(
+                keyCode: keyCode,
+                contextMenuActive: contextMenuActive
+            ) {
+                contextMenuActive = false
+            }
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+
+        let button: DockPointerButton
+        switch type {
+        case .leftMouseDown:
+            button = .primary
+        case .rightMouseDown:
+            button = .secondary
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+
+        lock.lock()
+        let menuActive = contextMenuActive
+        if !DockPointerInteraction.shouldResolveDockTarget(contextMenuActive: menuActive) {
+            if type == .leftMouseDown {
+                contextMenuActive = false
+            }
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
+        }
+        let screenFrames = cgScreenFrames
+        let callback = handler
+        lock.unlock()
+
+        // Fast-reject clicks outside possible Dock edges before doing any
+        // Accessibility IPC so non-Dock clicks never wait on foreign apps.
+        guard
+            screenFrames.isEmpty
+                || DockEdgeFilter.isNearPossibleDockEdge(
+                    point: event.location,
+                    screenFrames: screenFrames,
+                    origin: .topLeft
+                ),
+            let target = DockAccessibilityResolver.applicationTarget(at: event.location)
+        else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        switch DockPointerInteraction.action(
+            button: button,
+            controlPressed: event.flags.contains(.maskControl),
+            contextMenuActive: false
+        ) {
+        case .handlePrimaryClick:
+            // Suppressing the mouse-down is sufficient to prevent the Dock from
+            // activating an arbitrary app window. Mouse-up remains unmonitored so
+            // native context-menu commands receive their complete tracking sequence.
+            callback?(.click(target))
+            return nil
+        case .dismissForContextMenu:
+            lock.lock()
+            contextMenuActive = true
+            lock.unlock()
+            callback?(.contextMenu)
+            return Unmanaged.passUnretained(event)
+        case .ignore:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+}
+
+private let sharedDockTapState = DockTapState()
 
 private func dockEventCallback(
     proxy: CGEventTapProxy,
@@ -29,56 +179,7 @@ private func dockEventCallback(
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let dockEventTapReference {
-            CGEvent.tapEnable(tap: dockEventTapReference, enable: true)
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    guard DockPointerInteraction.shouldResolveDockTarget(
-        contextMenuActive: dockContextMenuActive
-    ) else {
-        if type == .leftMouseDown {
-            dockContextMenuActive = false
-        }
-        return Unmanaged.passUnretained(event)
-    }
-
-    let button: DockPointerButton
-    switch type {
-    case .leftMouseDown:
-        button = .primary
-    case .rightMouseDown:
-        button = .secondary
-    default:
-        return Unmanaged.passUnretained(event)
-    }
-
-    guard
-        let target = DockAccessibilityResolver.applicationTarget(at: event.location)
-    else {
-        return Unmanaged.passUnretained(event)
-    }
-
-    switch DockPointerInteraction.action(
-        button: button,
-        controlPressed: event.flags.contains(.maskControl),
-        contextMenuActive: dockContextMenuActive
-    ) {
-    case .handlePrimaryClick:
-        // Suppressing the mouse-down is sufficient to prevent the Dock from
-        // activating an arbitrary app window. Mouse-up remains unmonitored so
-        // native context-menu commands receive their complete tracking sequence.
-        dockInteractionHandler?(.click(target))
-        return nil
-    case .dismissForContextMenu:
-        dockContextMenuActive = true
-        dockInteractionHandler?(.contextMenu)
-        return Unmanaged.passUnretained(event)
-    case .ignore:
-        return Unmanaged.passUnretained(event)
-    }
+    sharedDockTapState.handleEvent(type: type, event: event)
 }
 
 private enum DockAccessibilityResolver {
@@ -89,6 +190,7 @@ private enum DockAccessibilityResolver {
 
     static func applicationTarget(at point: CGPoint) -> DockApplicationTarget? {
         let systemWideElement = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWideElement, 0.1)
         var hitElement: AXUIElement?
         guard
             AXUIElementCopyElementAtPosition(
@@ -158,22 +260,41 @@ public final class DockInteractionMonitor {
 
     public var handler: (@Sendable (DockInteractionEvent) -> Void)? {
         didSet {
-            dockInteractionHandler = handler
+            sharedDockTapState.setHandler(handler)
         }
     }
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var monitorThread: Thread?
     private var mouseMovedMonitor: Any?
+    private var screenChangeObserver: NSObjectProtocol?
     private var hoverResolutionTask: Task<Void, Never>?
+    private var lastEmittedHoverTarget: DockApplicationTarget?
+    private var isPreviewVisible = false
+
     public init() {}
 
+    public func setPreviewVisible(_ visible: Bool) {
+        isPreviewVisible = visible
+    }
+
     public func start() throws {
-        guard eventTap == nil else { return }
+        guard !sharedDockTapState.isRunning else { return }
+
+        refreshScreenFrames()
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshScreenFrames()
+            }
+        }
 
         let eventMask =
             (1 << CGEventType.leftMouseDown.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
+            | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.tapDisabledByTimeout.rawValue)
             | (1 << CGEventType.tapDisabledByUserInput.rawValue)
 
@@ -185,15 +306,35 @@ public final class DockInteractionMonitor {
             callback: dockEventCallback,
             userInfo: nil
         ) else {
+            if let screenChangeObserver {
+                NotificationCenter.default.removeObserver(screenChangeObserver)
+                self.screenChangeObserver = nil
+            }
             throw MonitorError.eventTapCreationFailed
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        eventTap = tap
-        runLoopSource = source
-        dockEventTapReference = tap
+        sharedDockTapState.configureStart(tap: tap, source: source)
+
+        // Keeping the mouse tap on its own run loop prevents main-thread UI work
+        // from delaying clicks or causing macOS to time out the event tap.
+        let started = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            let runLoop = CFRunLoopGetCurrent()!
+            let (tapReference, sourceReference) = sharedDockTapState.attachRunLoop(runLoop)
+            if let sourceReference {
+                CFRunLoopAddSource(runLoop, sourceReference, .commonModes)
+            }
+            if let tapReference {
+                CGEvent.tapEnable(tap: tapReference, enable: true)
+            }
+            started.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "Window Switcher Dock Monitor"
+        monitorThread = thread
+        thread.start()
+        started.wait()
 
         mouseMovedMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: .mouseMoved
@@ -211,32 +352,40 @@ public final class DockInteractionMonitor {
             NSEvent.removeMonitor(mouseMovedMonitor)
         }
         mouseMovedMonitor = nil
+        if let screenChangeObserver {
+            NotificationCenter.default.removeObserver(screenChangeObserver)
+        }
+        screenChangeObserver = nil
 
-        if let eventTap {
-            CGEvent.tapEnable(tap: eventTap, enable: false)
-            CFMachPortInvalidate(eventTap)
+        let (tap, runLoop) = sharedDockTapState.stopAndClear()
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        if let runLoop {
+            CFRunLoopStop(runLoop)
         }
-        eventTap = nil
-        runLoopSource = nil
-        dockEventTapReference = nil
-        dockContextMenuActive = false
-        dockInteractionHandler?(.hover(nil))
+        monitorThread = nil
+        emitHoverIfChanged(nil)
     }
 
     private func pointerDidMove() {
         hoverResolutionTask?.cancel()
         hoverResolutionTask = nil
 
-        let pointerLocation = NSEvent.mouseLocation
-        if dockContextMenuActive {
-            dockInteractionHandler?(.hover(nil))
+        if sharedDockTapState.isContextMenuActive {
+            emitHoverIfChanged(nil)
             return
         }
-        guard isNearPossibleDockEdge(pointerLocation) else {
-            dockInteractionHandler?(.hover(nil))
+
+        let pointerLocation = NSEvent.mouseLocation
+        let screenFrames = NSScreen.screens.map(\.frame)
+        guard DockEdgeFilter.isNearPossibleDockEdge(
+            point: pointerLocation,
+            screenFrames: screenFrames,
+            origin: .bottomLeft
+        ) else {
+            emitHoverIfChanged(nil)
             return
         }
 
@@ -247,32 +396,57 @@ public final class DockInteractionMonitor {
                 )
             )
             guard !Task.isCancelled, let self else { return }
-            let target = CGEvent(source: nil).flatMap {
-                DockAccessibilityResolver.applicationTarget(at: $0.location)
+            let cgLocation = CGEvent(source: nil)?.location
+            let target: DockApplicationTarget?
+            if let cgLocation {
+                target = await Task.detached(priority: .userInitiated) {
+                    DockAccessibilityResolver.applicationTarget(at: cgLocation)
+                }.value
+            } else {
+                target = nil
             }
-            dockInteractionHandler?(.hover(target))
-            hoverResolutionTask = nil
+            guard !Task.isCancelled else { return }
+            self.emitHoverIfChanged(target)
+            self.hoverResolutionTask = nil
         }
     }
 
     public func suppressHoverForContextMenu() {
         hoverResolutionTask?.cancel()
         hoverResolutionTask = nil
-        dockContextMenuActive = true
-        dockInteractionHandler?(.hover(nil))
+        sharedDockTapState.setContextMenuActive(true)
+        emitHoverIfChanged(nil)
     }
 
-    private func isNearPossibleDockEdge(_ point: NSPoint) -> Bool {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else {
-            return false
-        }
+    public func resetHoverState() {
+        hoverResolutionTask?.cancel()
+        hoverResolutionTask = nil
+        lastEmittedHoverTarget = nil
+    }
 
-        let frame = screen.frame
-        // AX hit-testing is deferred until the pointer settles near an edge.
-        // The Dock can only be placed on the bottom, left, or right screen edge.
-        let edgeDistance: CGFloat = 180
-        return point.y - frame.minY <= edgeDistance
-            || point.x - frame.minX <= edgeDistance
-            || frame.maxX - point.x <= edgeDistance
+    private func emitHoverIfChanged(_ target: DockApplicationTarget?) {
+        // When no Dock preview is visible, skip duplicate nil events so normal desktop
+        // mouse movement does no extra main-thread work. While a preview panel is open,
+        // still notify nil so moving from inside the panel back onto the desktop dismisses it.
+        guard target != lastEmittedHoverTarget || (target == nil && isPreviewVisible) else {
+            return
+        }
+        lastEmittedHoverTarget = target
+        handler?(.hover(target))
+    }
+
+    private func refreshScreenFrames() {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            sharedDockTapState.updateScreenFrames([])
+            return
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
+            sharedDockTapState.updateScreenFrames([])
+            return
+        }
+        let frames = displays.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
+        sharedDockTapState.updateScreenFrames(frames)
     }
 }

@@ -7,9 +7,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settingsStore = UserDefaultsSwitcherSettingsStore()
     private let permissionsService = MacPermissionsService()
     private let windowService = MacWindowService()
+    private let liveStreamManager = LiveWindowStreamManager()
     private let commandTabMonitor = CommandTabMonitor()
     private let dockInteractionMonitor = DockInteractionMonitor()
+    private let activeWindowObserver = ActiveWindowObserver()
 
+    private var currentSettings: SwitcherSettings = .default
     private var switcherController: SwitcherController!
     private var statusItemController: StatusItemController!
     private var preferencesController: PreferencesWindowController!
@@ -21,16 +24,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyDevelopmentIcon()
+        currentSettings = settingsStore.load()
 
         switcherController = SwitcherController(
             windowService: windowService,
-            settingsStore: settingsStore
+            settingsStore: settingsStore,
+            liveStreamManager: liveStreamManager
         )
-        switcherController.startActivityTracking()
+        switcherController.onMenuSessionChanged = { [weak self] active in
+            self?.commandTabMonitor.setMenuSessionActive(active)
+        }
+        switcherController.onDockPreviewVisibilityChanged = { [weak self] visible in
+            self?.dockInteractionMonitor.setPreviewVisible(visible)
+        }
+
+        activeWindowObserver.onActiveWindowChanged = { [weak self] in
+            self?.switcherController.observeActiveWindow()
+        }
+        activeWindowObserver.start()
+
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
-            selector: #selector(workspaceApplicationDidActivate),
-            name: NSWorkspace.didActivateApplicationNotification,
+            selector: #selector(workspaceApplicationDidTerminate),
+            name: NSWorkspace.didTerminateApplicationNotification,
             object: nil
         )
         statusItemController = StatusItemController(
@@ -46,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         commandTabMonitor.handler = { [weak self] gesture in
             DispatchQueue.main.async {
-                guard let self, self.settingsStore.load().isEnabled else { return }
+                guard let self, self.currentSettings.isEnabled else { return }
                 self.switcherController.handle(gesture)
             }
         }
@@ -60,6 +76,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDockMonitorIfEnabled()
 
         let permissions = permissionsService.snapshot()
+        if permissions.canRunSwitcher {
+            switcherController.warmCacheInBackground()
+        }
         if ProcessInfo.processInfo.arguments.contains("--preview") {
             DispatchQueue.main.async { [weak self] in
                 self?.switcherController.showForMenu()
@@ -76,17 +95,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        activeWindowObserver.refreshAttachment()
         preferencesController?.refresh()
         statusItemController?.refresh()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        activeWindowObserver.stop()
+        commandTabMonitor.stop()
+        dockInteractionMonitor.stop()
+        liveStreamManager.stopAll()
+    }
+
     @objc
-    private func workspaceApplicationDidActivate(_ notification: Notification) {
-        switcherController.observeActiveWindow()
+    private func workspaceApplicationDidTerminate(_ notification: Notification) {
+        guard
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+                as? NSRunningApplication
+        else {
+            return
+        }
+        switcherController.handleApplicationTerminated(
+            processIdentifier: app.processIdentifier
+        )
     }
 
     private func startMonitorIfEnabled() {
-        guard settingsStore.load().isEnabled else {
+        guard currentSettings.isEnabled else {
             commandTabMonitor.stop()
             return
         }
@@ -100,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startDockMonitorIfEnabled() {
-        guard settingsStore.load().dockWindowPreviewsEnabled else {
+        guard currentSettings.dockWindowPreviewsEnabled else {
             dockInteractionMonitor.stop()
             cancelDockHover()
             switcherController.dismissDockPreview()
@@ -116,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleDockInteraction(_ event: DockInteractionEvent) {
-        guard settingsStore.load().dockWindowPreviewsEnabled else { return }
+        guard currentSettings.dockWindowPreviewsEnabled else { return }
 
         switch event {
         case let .hover(target):
@@ -177,6 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         suppressDockHoverUntil = Date().addingTimeInterval(0.7)
         hoveredDockProcessIdentifier = nil
         cancelDockHover()
+        dockInteractionMonitor.resetHoverState()
 
         guard let application = runningApplication(for: target) else {
             reopenApplication(at: target.bundleURL)
@@ -222,9 +258,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runningApplication(
         for target: DockApplicationTarget
     ) -> NSRunningApplication? {
-        let targetURL = target.bundleURL.resolvingSymlinksInPath().standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == targetURL
+        let running = NSWorkspace.shared.runningApplications
+        let standardizedTarget = target.bundleURL.standardizedFileURL
+        // Fast path: avoid resolvingSymlinksInPath() filesystem syscalls when paths match directly.
+        if let directMatch = running.first(where: {
+            $0.bundleURL?.standardizedFileURL == standardizedTarget
+        }) {
+            return directMatch
+        }
+        let resolvedTarget = standardizedTarget.resolvingSymlinksInPath().standardizedFileURL
+        return running.first {
+            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == resolvedTarget
         }
     }
 
@@ -247,6 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshPermissionUI() {
+        activeWindowObserver.refreshAttachment()
         preferencesController.refresh()
         statusItemController.refresh()
     }
@@ -272,10 +317,11 @@ extension AppDelegate: StatusItemControllerDelegate {
     }
 
     func setSwitcherEnabled(_ enabled: Bool) {
-        var settings = settingsStore.load()
+        var settings = currentSettings
         settings.isEnabled = enabled
         do {
             try settingsStore.save(settings)
+            currentSettings = settings
             startMonitorIfEnabled()
             preferencesController.refresh()
             statusItemController.refresh()
@@ -306,6 +352,7 @@ extension AppDelegate: StatusItemControllerDelegate {
 
 extension AppDelegate: PreferencesWindowControllerDelegate {
     func preferencesDidChange(_ settings: SwitcherSettings) {
+        currentSettings = settings
         startMonitorIfEnabled()
         startDockMonitorIfEnabled()
         statusItemController.refresh()

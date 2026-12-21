@@ -24,32 +24,46 @@ enum WindowServerFocus {
         UnsafeMutablePointer<UInt8>
     ) -> CGError
 
-    static func focus(
-        processIdentifier: pid_t,
-        windowIdentifier: CGWindowID
-    ) -> Bool {
+    private struct ResolvedSymbols: @unchecked Sendable {
+        let setFrontProcess: SetFrontProcessFunction
+        let postEvent: PostEventFunction
+    }
+
+    // SkyLight stays loaded for the lifetime of an AppKit process, so resolve its
+    // symbols once instead of calling dlopen/dlsym/dlclose on every window focus.
+    private static let symbols: ResolvedSymbols? = {
         guard let handle = dlopen(
             "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
             RTLD_LAZY | RTLD_LOCAL
         ) else {
-            return false
+            return nil
         }
-        defer { dlclose(handle) }
-
         guard
             let setFrontSymbol = dlsym(handle, "_SLPSSetFrontProcessWithOptions"),
             let postEventSymbol = dlsym(handle, "SLPSPostEventRecordTo")
         else {
+            dlclose(handle)
+            return nil
+        }
+        return ResolvedSymbols(
+            setFrontProcess: unsafeBitCast(
+                setFrontSymbol,
+                to: SetFrontProcessFunction.self
+            ),
+            postEvent: unsafeBitCast(
+                postEventSymbol,
+                to: PostEventFunction.self
+            )
+        )
+    }()
+
+    static func focus(
+        processIdentifier: pid_t,
+        windowIdentifier: CGWindowID
+    ) -> Bool {
+        guard let symbols else {
             return false
         }
-        let setFrontProcess = unsafeBitCast(
-            setFrontSymbol,
-            to: SetFrontProcessFunction.self
-        )
-        let postEvent = unsafeBitCast(
-            postEventSymbol,
-            to: PostEventFunction.self
-        )
 
         var process = ProcessSerialNumber()
         let processResult = legacyGetProcessForPID(processIdentifier, &process)
@@ -57,7 +71,7 @@ enum WindowServerFocus {
             return false
         }
 
-        let frontResult = setFrontProcess(
+        let frontResult = symbols.setFrontProcess(
             &process,
             windowIdentifier,
             WindowServerFocusMode.userGenerated
@@ -69,7 +83,7 @@ enum WindowServerFocus {
         let keyResult = makeKey(
             process: &process,
             windowIdentifier: windowIdentifier,
-            postEvent: postEvent
+            postEvent: symbols.postEvent
         )
         return keyResult == .success
     }
