@@ -15,6 +15,7 @@ public final class SwitchableWindow: Identifiable, ObservableObject {
     @Published public var windowTitle: String
     @Published public var preview: NSImage?
     @Published public var isMinimized: Bool
+    @Published public var isOnscreen: Bool
     @Published public var bounds: CGRect
 
     var accessibilityElement: AXUIElement?
@@ -28,6 +29,7 @@ public final class SwitchableWindow: Identifiable, ObservableObject {
         windowTitle: String,
         preview: NSImage?,
         isMinimized: Bool,
+        isOnscreen: Bool = true,
         bounds: CGRect,
         accessibilityElement: AXUIElement? = nil
     ) {
@@ -39,6 +41,7 @@ public final class SwitchableWindow: Identifiable, ObservableObject {
         self.windowTitle = WindowDisplayTitle.resolve(windowTitle: windowTitle, appName: appName)
         self.preview = preview
         self.isMinimized = isMinimized
+        self.isOnscreen = isOnscreen
         self.bounds = bounds
         self.accessibilityElement = accessibilityElement
     }
@@ -49,6 +52,9 @@ public final class SwitchableWindow: Identifiable, ObservableObject {
         }
         if isMinimized != newer.isMinimized {
             isMinimized = newer.isMinimized
+        }
+        if isOnscreen != newer.isOnscreen {
+            isOnscreen = newer.isOnscreen
         }
         if bounds != newer.bounds {
             bounds = newer.bounds
@@ -62,9 +68,31 @@ public final class SwitchableWindow: Identifiable, ObservableObject {
     }
 }
 
+public enum PreviewCaptureClock {
+    private static let state = PreviewCaptureClockState()
+
+    public static func next() -> UInt64 {
+        state.next()
+    }
+}
+
+private final class PreviewCaptureClockState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counter: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.lock()
+        counter &+= 1
+        let value = counter
+        lock.unlock()
+        return value
+    }
+}
+
 @MainActor
 public protocol WindowService: AnyObject {
     func activeWindowIdentifier() -> String?
+    func activeWindowIdentifierAsync() async -> String?
     func focusedWindowIdentifier(in windows: [SwitchableWindow]) -> String?
     func discoverWindows(
         includeMinimized: Bool,
@@ -78,14 +106,67 @@ public protocol WindowService: AnyObject {
         refreshPreviews: Bool,
         previewRefreshLimit: Int?
     ) async -> [SwitchableWindow]
+    func discoverWindowsAsync(
+        includeMinimized: Bool,
+        processIdentifier: pid_t?,
+        refreshPreviews: Bool,
+        previewRefreshLimit: Int?,
+        priority: TaskPriority,
+        maxConcurrentPreviewCaptures: Int
+    ) async -> [SwitchableWindow]
     func refreshPreviewsAsync(
         for windows: [SwitchableWindow],
         bestResolution: Bool
     ) async -> [CGWindowID: NSImage]
+    @discardableResult
+    func updateCachedPreview(
+        _ image: NSImage,
+        for windowIdentifier: CGWindowID,
+        processIdentifier: pid_t?,
+        sequence: UInt64?
+    ) -> Bool
     func activate(_ window: SwitchableWindow)
     func quitApplication(owning window: SwitchableWindow)
     func close(_ window: SwitchableWindow)
+    func closeAsync(_ window: SwitchableWindow) async -> Bool
     func pruneTerminatedProcess(_ processIdentifier: pid_t)
+}
+
+public extension WindowService {
+    func activeWindowIdentifierAsync() async -> String? {
+        activeWindowIdentifier()
+    }
+
+    func discoverWindowsAsync(
+        includeMinimized: Bool,
+        processIdentifier: pid_t? = nil,
+        refreshPreviews: Bool = true,
+        previewRefreshLimit: Int? = nil,
+        priority: TaskPriority,
+        maxConcurrentPreviewCaptures: Int
+    ) async -> [SwitchableWindow] {
+        await discoverWindowsAsync(
+            includeMinimized: includeMinimized,
+            processIdentifier: processIdentifier,
+            refreshPreviews: refreshPreviews,
+            previewRefreshLimit: previewRefreshLimit
+        )
+    }
+
+    @discardableResult
+    func updateCachedPreview(
+        _ image: NSImage,
+        for windowIdentifier: CGWindowID,
+        processIdentifier: pid_t? = nil,
+        sequence: UInt64? = nil
+    ) -> Bool {
+        true
+    }
+
+    func closeAsync(_ window: SwitchableWindow) async -> Bool {
+        close(window)
+        return true
+    }
 }
 
 private struct AXElementBox: @unchecked Sendable {
@@ -136,6 +217,7 @@ private struct DiscoveredWindowDescriptor: Sendable {
     let appIcon: NSImageBox
     let windowTitle: String
     let isMinimized: Bool
+    let isOnscreen: Bool
     let bounds: CGRect
     let accessibilityElement: AXElementBox?
     let order: Int
@@ -144,9 +226,11 @@ private struct DiscoveredWindowDescriptor: Sendable {
 private struct PerAppScanResult: Sendable {
     let processIdentifier: pid_t
     let isAccessory: Bool
+    let axSucceeded: Bool
     let appRecordIdentifiers: Set<CGWindowID>
     let windows: [DiscoveredWindowDescriptor]
     let seenIdentifiers: Set<CGWindowID>
+    let excludedIdentifiers: Set<CGWindowID>
 }
 
 private struct AsyncDiscoveryOutput: Sendable {
@@ -221,23 +305,59 @@ private enum WindowDiscoveryWorker {
     ) -> PerAppScanResult {
         let applicationElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(applicationElement, axMessagingTimeoutSeconds)
-        let accessibilityWindows: [AXUIElement] = copyAttribute(
+        var rawWindowsValue: CFTypeRef?
+        let copyError = AXUIElementCopyAttributeValue(
             applicationElement,
-            attribute: kAXWindowsAttribute as CFString,
-            as: [AXUIElement].self
-        ) ?? []
+            kAXWindowsAttribute as CFString,
+            &rawWindowsValue
+        )
+        var scanReliable = copyError == .success
+        let accessibilityWindows = (rawWindowsValue as? [AXUIElement]) ?? []
 
-        var appWindows: [DiscoveredWindowDescriptor] = []
+        struct CandidateWindow {
+            let index: Int
+            let element: AXUIElement
+            let attributes: BatchedWindowAttributes
+            let explicitIdentifier: CGWindowID?
+        }
+
+        // Pass 1: Read attributes and reserve ALL explicit WindowServer IDs (including
+        // intentionally excluded minimized windows) before doing any fuzzy matching.
+        // That guarantees fuzzy matching can never claim an ID owned by a later AX window,
+        // and duplicate AX windows from macOS never produce duplicate identifiers.
+        var explicitCandidates: [CandidateWindow] = []
+        var fuzzyCandidates: [CandidateWindow] = []
         var seenIdentifiers: Set<CGWindowID> = []
-        let appRecords = records.filter { $0.processIdentifier == app.processIdentifier }
+        var excludedIdentifiers: Set<CGWindowID> = []
 
         for (index, element) in accessibilityWindows.enumerated() {
+            if Task.isCancelled {
+                scanReliable = false
+                break
+            }
             AXUIElementSetMessagingTimeout(element, axMessagingTimeoutSeconds)
-            guard let attributes = copyWindowAttributes(element) else { continue }
-            guard attributes.isStandardWindow else { continue }
-            guard includeMinimized || !attributes.isMinimized else { continue }
+            let attributes: BatchedWindowAttributes
+            switch copyWindowAttributes(element) {
+            case let .standard(parsed):
+                attributes = parsed
+            case .nonStandard:
+                continue
+            case .ipcFailure:
+                scanReliable = false
+                continue
+            }
 
             let explicitIdentifier = windowIdentifier(for: element)
+            guard includeMinimized || !attributes.isMinimized else {
+                // Do not permanently cache an accessory app as having no windows
+                // when it actually has minimized windows that were filtered out.
+                scanReliable = false
+                if let explicitIdentifier {
+                    excludedIdentifiers.insert(explicitIdentifier)
+                }
+                continue
+            }
+
             guard AccessibilityWindowLiveness.shouldInclude(
                 explicitIdentifier: explicitIdentifier,
                 currentWindowServerIdentifiers: currentIdentifiers
@@ -245,50 +365,101 @@ private enum WindowDiscoveryWorker {
                 continue
             }
 
-            let explicitRecord = explicitIdentifier.flatMap { recordsByIdentifier[$0] }
-            let position = attributes.position ?? explicitRecord?.bounds.origin ?? .zero
-            let size = attributes.size ?? explicitRecord?.bounds.size ?? .zero
+            let candidate = CandidateWindow(
+                index: index,
+                element: element,
+                attributes: attributes,
+                explicitIdentifier: explicitIdentifier
+            )
+            if let explicitIdentifier {
+                if seenIdentifiers.insert(explicitIdentifier).inserted {
+                    explicitCandidates.append(candidate)
+                }
+            } else {
+                fuzzyCandidates.append(candidate)
+            }
+        }
+
+        var appWindows: [DiscoveredWindowDescriptor] = []
+        var emittedDescriptorIDs: Set<String> = []
+        let appRecords = records.filter { $0.processIdentifier == app.processIdentifier }
+
+        for candidate in explicitCandidates {
+            guard let explicitIdentifier = candidate.explicitIdentifier else { continue }
+            let explicitRecord = recordsByIdentifier[explicitIdentifier]
+            let position = candidate.attributes.position ?? explicitRecord?.bounds.origin ?? .zero
+            let size = candidate.attributes.size ?? explicitRecord?.bounds.size ?? .zero
+            guard size.width >= 120, size.height >= 80 else { continue }
+
+            let descriptorID = "\(app.processIdentifier)-\(explicitIdentifier)"
+            guard emittedDescriptorIDs.insert(descriptorID).inserted else { continue }
+
+            let accessibilityBounds = CGRect(origin: position, size: size)
+            appWindows.append(
+                DiscoveredWindowDescriptor(
+                    id: descriptorID,
+                    processIdentifier: app.processIdentifier,
+                    windowIdentifier: explicitIdentifier,
+                    appName: app.localizedName,
+                    appIcon: app.icon,
+                    windowTitle: candidate.attributes.title.isEmpty
+                        ? explicitRecord?.title ?? ""
+                        : candidate.attributes.title,
+                    isMinimized: candidate.attributes.isMinimized,
+                    isOnscreen: explicitRecord?.isOnscreen ?? !candidate.attributes.isMinimized,
+                    bounds: explicitRecord?.bounds ?? accessibilityBounds,
+                    accessibilityElement: AXElementBox(element: candidate.element),
+                    order: frontToBackOrder[explicitIdentifier] ?? Int.max
+                )
+            )
+        }
+
+        // Pass 2: Fuzzy-match AX windows without an explicit WindowServer ID against
+        // remaining unclaimed records.
+        for candidate in fuzzyCandidates {
+            guard !Task.isCancelled else { break }
+            let position = candidate.attributes.position ?? .zero
+            let size = candidate.attributes.size ?? .zero
             guard size.width >= 120, size.height >= 80 else { continue }
 
             let accessibilityBounds = CGRect(origin: position, size: size)
-            let matchedRecord: CGWindowRecord?
-            if let explicitRecord {
-                matchedRecord = explicitRecord
-            } else {
-                let unmatchedRecords = appRecords.filter {
-                    !seenIdentifiers.contains($0.identifier)
-                }
-                let descriptor = WindowMatchDescriptor(
-                    processIdentifier: app.processIdentifier,
-                    title: attributes.title,
-                    bounds: accessibilityBounds
-                )
-                let candidateDescriptors = unmatchedRecords.map(\.matchDescriptor)
-                matchedRecord = WindowRecordMatcher.bestMatchIndex(
-                    for: descriptor,
-                    in: candidateDescriptors
-                ).map { unmatchedRecords[$0] }
+            let unmatchedRecords = appRecords.filter {
+                !seenIdentifiers.contains($0.identifier)
+                    && !excludedIdentifiers.contains($0.identifier)
+            }
+            let descriptor = WindowMatchDescriptor(
+                processIdentifier: app.processIdentifier,
+                title: candidate.attributes.title,
+                bounds: accessibilityBounds
+            )
+            let matchedRecord = WindowRecordMatcher.bestMatchIndex(
+                for: descriptor,
+                in: unmatchedRecords.map(\.matchDescriptor)
+            ).map { unmatchedRecords[$0] }
+
+            let identifier = matchedRecord?.identifier
+            if let identifier {
+                guard seenIdentifiers.insert(identifier).inserted else { continue }
             }
 
-            let identifier = explicitIdentifier ?? matchedRecord?.identifier
-            if let identifier {
-                seenIdentifiers.insert(identifier)
-            }
+            let descriptorID = identifier.map { "\(app.processIdentifier)-\($0)" }
+                ?? "\(app.processIdentifier)-ax-\(candidate.index)-\(candidate.attributes.title)"
+            guard emittedDescriptorIDs.insert(descriptorID).inserted else { continue }
 
             appWindows.append(
                 DiscoveredWindowDescriptor(
-                    id: identifier.map { "\(app.processIdentifier)-\($0)" }
-                        ?? "\(app.processIdentifier)-ax-\(index)-\(attributes.title)",
+                    id: descriptorID,
                     processIdentifier: app.processIdentifier,
                     windowIdentifier: identifier,
                     appName: app.localizedName,
                     appIcon: app.icon,
-                    windowTitle: attributes.title.isEmpty
+                    windowTitle: candidate.attributes.title.isEmpty
                         ? matchedRecord?.title ?? ""
-                        : attributes.title,
-                    isMinimized: attributes.isMinimized,
+                        : candidate.attributes.title,
+                    isMinimized: candidate.attributes.isMinimized,
+                    isOnscreen: matchedRecord?.isOnscreen ?? !candidate.attributes.isMinimized,
                     bounds: matchedRecord?.bounds ?? accessibilityBounds,
-                    accessibilityElement: AXElementBox(element: element),
+                    accessibilityElement: AXElementBox(element: candidate.element),
                     order: identifier.flatMap { frontToBackOrder[$0] } ?? Int.max
                 )
             )
@@ -297,20 +468,27 @@ private enum WindowDiscoveryWorker {
         return PerAppScanResult(
             processIdentifier: app.processIdentifier,
             isAccessory: app.kind == .accessory,
+            axSucceeded: scanReliable,
             appRecordIdentifiers: appRecordIdentifiers,
             windows: appWindows,
-            seenIdentifiers: seenIdentifiers
+            seenIdentifiers: seenIdentifiers,
+            excludedIdentifiers: excludedIdentifiers
         )
     }
 
     static func fallbackDescriptors(
         records: [CGWindowRecord],
         seenIdentifiers: Set<CGWindowID>,
+        excludedIdentifiers: Set<CGWindowID>,
         appsByPID: [pid_t: RunningAppSnapshot],
         frontToBackOrder: [CGWindowID: Int]
     ) -> [DiscoveredWindowDescriptor] {
         var result: [DiscoveredWindowDescriptor] = []
-        for record in records where !seenIdentifiers.contains(record.identifier) {
+        for record in records where
+            !seenIdentifiers.contains(record.identifier)
+                && !excludedIdentifiers.contains(record.identifier)
+        {
+            guard !Task.isCancelled else { break }
             // Check title before WindowSpaceMembership to avoid WindowServer IPC
             // for untitled auxiliary surfaces.
             let hasTitle = !record.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -341,6 +519,7 @@ private enum WindowDiscoveryWorker {
                     appIcon: app.icon,
                     windowTitle: record.title,
                     isMinimized: false,
+                    isOnscreen: record.isOnscreen,
                     bounds: record.bounds,
                     accessibilityElement: nil,
                     order: frontToBackOrder[record.identifier] ?? Int.max
@@ -348,6 +527,22 @@ private enum WindowDiscoveryWorker {
             )
         }
         return result
+    }
+
+    static func deduplicate(_ descriptors: [DiscoveredWindowDescriptor]) -> [DiscoveredWindowDescriptor] {
+        var seenIDs: Set<String> = []
+        var seenWindowIDs: Set<CGWindowID> = []
+        var unique: [DiscoveredWindowDescriptor] = []
+        unique.reserveCapacity(descriptors.count)
+
+        for descriptor in descriptors {
+            guard seenIDs.insert(descriptor.id).inserted else { continue }
+            if let windowID = descriptor.windowIdentifier {
+                guard seenWindowIDs.insert(windowID).inserted else { continue }
+            }
+            unique.append(descriptor)
+        }
+        return unique
     }
 
     static func captureDownscaledPreview(
@@ -382,10 +577,13 @@ private enum WindowDiscoveryWorker {
 
     static func capturePreviewsInParallel(
         targets: [(CGWindowID, CGRect)],
-        bestResolution: Bool
+        bestResolution: Bool,
+        priority: TaskPriority = .userInitiated,
+        maxConcurrency: Int = maxConcurrentPreviewCaptures
     ) async -> [CGWindowID: CGImageBox] {
         guard !targets.isEmpty else { return [:] }
 
+        let concurrencyLimit = max(1, maxConcurrency)
         return await withTaskGroup(
             of: (CGWindowID, CGImageBox)?.self,
             returning: [CGWindowID: CGImageBox].self
@@ -393,12 +591,13 @@ private enum WindowDiscoveryWorker {
             var captured: [CGWindowID: CGImageBox] = [:]
             captured.reserveCapacity(targets.count)
             var nextIndex = 0
-            let initialBatch = min(maxConcurrentPreviewCaptures, targets.count)
+            let initialBatch = min(concurrencyLimit, targets.count)
 
             for _ in 0..<initialBatch {
                 let (windowID, bounds) = targets[nextIndex]
                 nextIndex += 1
-                group.addTask(priority: .userInitiated) {
+                group.addTask(priority: priority) {
+                    guard !Task.isCancelled else { return nil }
                     guard let image = captureDownscaledPreview(
                         windowIdentifier: windowID,
                         bounds: bounds,
@@ -414,10 +613,11 @@ private enum WindowDiscoveryWorker {
                 if let (windowID, imageBox) = result {
                     captured[windowID] = imageBox
                 }
-                if nextIndex < targets.count {
+                if !Task.isCancelled, nextIndex < targets.count {
                     let (windowID, bounds) = targets[nextIndex]
                     nextIndex += 1
-                    group.addTask(priority: .userInitiated) {
+                    group.addTask(priority: priority) {
+                        guard !Task.isCancelled else { return nil }
                         guard let image = captureDownscaledPreview(
                             windowIdentifier: windowID,
                             bounds: bounds,
@@ -479,7 +679,22 @@ private enum WindowDiscoveryWorker {
         let size: CGSize?
     }
 
-    private static func copyWindowAttributes(_ element: AXUIElement) -> BatchedWindowAttributes? {
+    private enum WindowAttributeReadResult {
+        case standard(BatchedWindowAttributes)
+        case nonStandard
+        case ipcFailure
+    }
+
+    private static func isFatalAXAttributeError(_ value: AnyObject) -> Bool {
+        guard CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        let axValue = value as! AXValue
+        guard AXValueGetType(axValue) == .axError else { return false }
+        var axError = AXError.success
+        guard AXValueGetValue(axValue, .axError, &axError) else { return true }
+        return axError != .success && axError != .attributeUnsupported && axError != .noValue
+    }
+
+    private static func copyWindowAttributes(_ element: AXUIElement) -> WindowAttributeReadResult {
         var rawValues: CFArray?
         let result = AXUIElementCopyMultipleAttributeValues(
             element,
@@ -488,30 +703,38 @@ private enum WindowDiscoveryWorker {
             &rawValues
         )
         guard result == .success, let values = rawValues as? [AnyObject], values.count == 6 else {
-            return nil
+            return .ipcFailure
+        }
+
+        // AXUIElementCopyMultipleAttributeValues can return .success while embedding
+        // per-attribute AXError values (e.g., .cannotComplete on a busy app).
+        if isFatalAXAttributeError(values[0]) || isFatalAXAttributeError(values[1]) {
+            return .ipcFailure
         }
 
         guard let role = values[0] as? String, role == (kAXWindowRole as String) else {
-            return nil
+            return .nonStandard
         }
         let subrole = values[1] as? String
         let isStandard = subrole == nil
             || subrole == (kAXStandardWindowSubrole as String)
             || subrole == (kAXDialogSubrole as String)
         guard isStandard else {
-            return nil
+            return .nonStandard
         }
 
         let isMinimized = (values[2] as? Bool) ?? false
         let title = (values[3] as? String) ?? ""
         let position = extractPoint(values[4])
         let size = extractSize(values[5])
-        return BatchedWindowAttributes(
-            isStandardWindow: true,
-            isMinimized: isMinimized,
-            title: title,
-            position: position,
-            size: size
+        return .standard(
+            BatchedWindowAttributes(
+                isStandardWindow: true,
+                isMinimized: isMinimized,
+                title: title,
+                position: position,
+                size: size
+            )
         )
     }
 
@@ -583,10 +806,18 @@ public final class MacWindowService: WindowService {
             accessibilityDescription: "Application"
         ) ?? NSImage(size: NSSize(width: 32, height: 32))
 
+    private static let maximumPreviewCacheEntries = 64
+
     private var previewCache: [CGWindowID: NSImage] = [:]
     private var previewProcessByWindow: [CGWindowID: pid_t] = [:]
+    private var previewSequenceByWindow: [CGWindowID: UInt64] = [:]
+    private var previewOrder: [CGWindowID] = []
+    private var terminatedProcesses: Set<pid_t> = []
+    private var iconCache: [pid_t: NSImage] = [:]
     private var accessoryWindowScanCache = AccessoryWindowScanCache()
     private var previewRefreshCursor = 0
+    private var activationGeneration: UInt64 = 0
+    private var activationTask: Task<Void, Never>?
 
     public init() {}
 
@@ -598,23 +829,47 @@ public final class MacWindowService: WindowService {
             return nil
         }
 
-        let applicationElement = AXUIElementCreateApplication(application.processIdentifier)
+        return Self.resolveActiveWindowIdentifier(
+            processIdentifier: application.processIdentifier
+        )
+    }
+
+    public func activeWindowIdentifierAsync() async -> String? {
+        guard
+            let application = NSWorkspace.shared.frontmostApplication,
+            application.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else {
+            return nil
+        }
+
+        let pid = application.processIdentifier
+        return await Task.detached(priority: .utility) {
+            Self.resolveActiveWindowIdentifier(processIdentifier: pid)
+        }.value
+    }
+
+    private nonisolated static func resolveActiveWindowIdentifier(
+        processIdentifier: pid_t
+    ) -> String? {
+        let applicationElement = AXUIElementCreateApplication(processIdentifier)
         AXUIElementSetMessagingTimeout(applicationElement, 0.1)
         if
             let focusedWindow = WindowDiscoveryWorker.copyAttribute(
                 applicationElement,
                 attribute: kAXFocusedWindowAttribute as CFString,
                 as: AXUIElement.self
-            ),
-            let identifier = WindowDiscoveryWorker.windowIdentifier(for: focusedWindow)
+            )
         {
-            return "\(application.processIdentifier)-\(identifier)"
+            AXUIElementSetMessagingTimeout(focusedWindow, 0.1)
+            if let identifier = WindowDiscoveryWorker.windowIdentifier(for: focusedWindow) {
+                return "\(processIdentifier)-\(identifier)"
+            }
         }
 
         return WindowDiscoveryWorker.coreGraphicsWindowRecords().first {
-            $0.processIdentifier == application.processIdentifier
+            $0.processIdentifier == processIdentifier
         }.map {
-            "\(application.processIdentifier)-\($0.identifier)"
+            "\(processIdentifier)-\($0.identifier)"
         }
     }
 
@@ -633,6 +888,7 @@ public final class MacWindowService: WindowService {
         )
 
         if let focusedWindow {
+            AXUIElementSetMessagingTimeout(focusedWindow, 0.1)
             if let identifier = WindowDiscoveryWorker.windowIdentifier(for: focusedWindow) {
                 let stableIdentifier = "\(pid)-\(identifier)"
                 if windows.contains(where: { $0.id == stableIdentifier }) {
@@ -702,8 +958,11 @@ public final class MacWindowService: WindowService {
         refreshPreviews: Bool = true,
         previewRefreshLimit: Int? = nil
     ) -> [SwitchableWindow] {
-        let appSnapshots = snapshotRunningApplications()
-        let cachedPreviewIdentifiers = Set(previewCache.keys)
+        let (appSnapshots, allRunningPIDs) = snapshotRunningApplications(
+            processIdentifier: processIdentifier
+        )
+        let initialPreviewSnapshot = previewCache
+        let cachedPreviewIdentifiers = Set(initialPreviewSnapshot.keys)
         let screenCaptureGranted = CGPreflightScreenCaptureAccess()
         let scanCacheSnapshot = accessoryWindowScanCache
         let cursorSnapshot = previewRefreshCursor
@@ -723,7 +982,8 @@ public final class MacWindowService: WindowService {
         return finalizeDiscovery(
             output: output,
             processIdentifier: processIdentifier,
-            runningProcessIdentifiers: Set(appSnapshots.map(\.processIdentifier))
+            runningProcessIdentifiers: allRunningPIDs,
+            initialPreviewSnapshot: initialPreviewSnapshot
         )
     }
 
@@ -733,13 +993,35 @@ public final class MacWindowService: WindowService {
         refreshPreviews: Bool = true,
         previewRefreshLimit: Int? = nil
     ) async -> [SwitchableWindow] {
-        let appSnapshots = snapshotRunningApplications()
-        let cachedPreviewIdentifiers = Set(previewCache.keys)
+        await discoverWindowsAsync(
+            includeMinimized: includeMinimized,
+            processIdentifier: processIdentifier,
+            refreshPreviews: refreshPreviews,
+            previewRefreshLimit: previewRefreshLimit,
+            priority: .userInitiated,
+            maxConcurrentPreviewCaptures: 6
+        )
+    }
+
+    public func discoverWindowsAsync(
+        includeMinimized: Bool,
+        processIdentifier: pid_t? = nil,
+        refreshPreviews: Bool = true,
+        previewRefreshLimit: Int? = nil,
+        priority: TaskPriority,
+        maxConcurrentPreviewCaptures: Int
+    ) async -> [SwitchableWindow] {
+        let (appSnapshots, allRunningPIDs) = snapshotRunningApplications(
+            processIdentifier: processIdentifier
+        )
+        let initialPreviewSnapshot = previewCache
+        let cachedPreviewIdentifiers = Set(initialPreviewSnapshot.keys)
         let screenCaptureGranted = CGPreflightScreenCaptureAccess()
         let scanCacheSnapshot = accessoryWindowScanCache
         let cursorSnapshot = previewRefreshCursor
+        let captureSequence = PreviewCaptureClock.next()
 
-        let output = await Task.detached(priority: .userInitiated) {
+        let output = await Task.detached(priority: priority) {
             await Self.performDiscoveryAsync(
                 appSnapshots: appSnapshots,
                 includeMinimized: includeMinimized,
@@ -749,14 +1031,20 @@ public final class MacWindowService: WindowService {
                 cachedPreviewIdentifiers: cachedPreviewIdentifiers,
                 scanCacheSnapshot: scanCacheSnapshot,
                 cursorSnapshot: cursorSnapshot,
-                screenCaptureGranted: screenCaptureGranted
+                screenCaptureGranted: screenCaptureGranted,
+                priority: priority,
+                maxConcurrentPreviewCaptures: maxConcurrentPreviewCaptures
             )
         }.value
+
+        guard !Task.isCancelled else { return [] }
 
         return finalizeDiscovery(
             output: output,
             processIdentifier: processIdentifier,
-            runningProcessIdentifiers: Set(appSnapshots.map(\.processIdentifier))
+            runningProcessIdentifiers: allRunningPIDs,
+            captureSequence: captureSequence,
+            initialPreviewSnapshot: initialPreviewSnapshot
         )
     }
 
@@ -772,11 +1060,13 @@ public final class MacWindowService: WindowService {
         guard !targets.isEmpty else { return [:] }
 
         let processByWindow = Dictionary(
-            uniqueKeysWithValues: windows.compactMap { window -> (CGWindowID, pid_t)? in
+            windows.compactMap { window -> (CGWindowID, pid_t)? in
                 guard let id = window.windowIdentifier else { return nil }
                 return (id, window.processIdentifier)
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
+        let captureSequence = PreviewCaptureClock.next()
 
         let captured = await Task.detached(priority: .userInitiated) {
             await WindowDiscoveryWorker.capturePreviewsInParallel(
@@ -785,23 +1075,68 @@ public final class MacWindowService: WindowService {
             )
         }.value
 
+        guard !Task.isCancelled else { return [:] }
+
         var images: [CGWindowID: NSImage] = [:]
         images.reserveCapacity(captured.count)
         for (windowID, imageBox) in captured {
+            let pid = processByWindow[windowID]
+            if let pid, terminatedProcesses.contains(pid) {
+                continue
+            }
             let nsImage = NSImage(
                 cgImage: imageBox.image,
                 size: NSSize(width: imageBox.image.width, height: imageBox.image.height)
             )
-            previewCache[windowID] = nsImage
-            if let pid = processByWindow[windowID] {
-                previewProcessByWindow[windowID] = pid
+            let accepted = storePreview(
+                nsImage,
+                for: windowID,
+                processIdentifier: pid,
+                sequence: captureSequence
+            )
+            if accepted {
+                images[windowID] = nsImage
+            } else if let newer = previewCache[windowID] {
+                images[windowID] = newer
             }
-            images[windowID] = nsImage
         }
         return images
     }
 
+    @discardableResult
+    public func updateCachedPreview(
+        _ image: NSImage,
+        for windowIdentifier: CGWindowID,
+        processIdentifier: pid_t? = nil,
+        sequence: UInt64? = nil
+    ) -> Bool {
+        let resolvedPID = processIdentifier ?? previewProcessByWindow[windowIdentifier]
+        if let resolvedPID {
+            if terminatedProcesses.contains(resolvedPID) {
+                return false
+            }
+            if
+                let runningApp = NSRunningApplication(processIdentifier: resolvedPID),
+                runningApp.isTerminated
+            {
+                return false
+            }
+        }
+        let effectiveSequence = sequence ?? PreviewCaptureClock.next()
+        return storePreview(
+            image,
+            for: windowIdentifier,
+            processIdentifier: resolvedPID,
+            sequence: effectiveSequence
+        )
+    }
+
     public func activate(_ window: SwitchableWindow) {
+        activationGeneration &+= 1
+        let expectedGeneration = activationGeneration
+        activationTask?.cancel()
+        activationTask = nil
+
         guard let application = NSRunningApplication(processIdentifier: window.processIdentifier) else {
             return
         }
@@ -822,27 +1157,64 @@ public final class MacWindowService: WindowService {
                 raise(window)
             } else {
                 // Cross-Space fallback windows may need a remote AX token scan to raise;
-                // run that off the main thread so switching never blocks UI responsiveness.
+                // run off MainActor and verify generation + frontmost app before raising
+                // so a slow resolution never steals focus after a subsequent switch.
                 let pid = window.processIdentifier
-                Task.detached(priority: .userInitiated) { [weak window] in
-                    guard let resolved = AccessibilityWindowResolver.resolve(
-                        processIdentifier: pid,
-                        windowIdentifier: windowIdentifier
-                    ) else {
+                activationTask = Task { @MainActor [weak self, weak window] in
+                    let resolvedBox = await Task.detached(priority: .userInitiated) {
+                        AccessibilityWindowResolver.resolve(
+                            processIdentifier: pid,
+                            windowIdentifier: windowIdentifier
+                        ).map(AXElementBox.init(element:))
+                    }.value
+                    guard
+                        let self,
+                        !Task.isCancelled,
+                        self.activationGeneration == expectedGeneration,
+                        let resolved = resolvedBox?.element
+                    else {
                         return
                     }
-                    AXUIElementPerformAction(resolved, kAXRaiseAction as CFString)
-                    let box = AXElementBox(element: resolved)
-                    await MainActor.run {
-                        window?.accessibilityElement = box.element
+                    window?.accessibilityElement = resolved
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                        AXUIElementSetMessagingTimeout(resolved, 0.1)
+                        AXUIElementPerformAction(resolved, kAXRaiseAction as CFString)
                     }
                 }
             }
             return
         }
 
-        focusAndRaise(window)
-        application.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        if window.accessibilityElement != nil {
+            focusAndRaise(window)
+            application.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            return
+        }
+
+        application.activate(options: [.activateIgnoringOtherApps])
+        if let windowIdentifier = window.windowIdentifier {
+            let pid = window.processIdentifier
+            activationTask = Task { @MainActor [weak self, weak window] in
+                let resolvedBox = await Task.detached(priority: .userInitiated) {
+                    AccessibilityWindowResolver.resolve(
+                        processIdentifier: pid,
+                        windowIdentifier: windowIdentifier
+                    ).map(AXElementBox.init(element:))
+                }.value
+                guard
+                    let self,
+                    !Task.isCancelled,
+                    self.activationGeneration == expectedGeneration,
+                    let resolved = resolvedBox?.element
+                else {
+                    return
+                }
+                window?.accessibilityElement = resolved
+                if let window {
+                    self.focusAndRaise(window)
+                }
+            }
+        }
     }
 
     public func quitApplication(owning window: SwitchableWindow) {
@@ -850,54 +1222,96 @@ public final class MacWindowService: WindowService {
     }
 
     public func close(_ window: SwitchableWindow) {
-        if let element = window.accessibilityElement {
-            pressCloseButton(on: element)
-            return
-        }
-
-        guard let windowIdentifier = window.windowIdentifier else { return }
-        let pid = window.processIdentifier
-        Task.detached(priority: .userInitiated) {
-            guard let resolved = AccessibilityWindowResolver.resolve(
-                processIdentifier: pid,
-                windowIdentifier: windowIdentifier
-            ) else {
-                return
-            }
-            if let closeButton = WindowDiscoveryWorker.copyAttribute(
-                resolved,
-                attribute: kAXCloseButtonAttribute as CFString,
-                as: AXUIElement.self
-            ) {
-                AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
-            }
+        Task { @MainActor [weak self] in
+            _ = await self?.closeAsync(window)
         }
     }
 
+    public func closeAsync(_ window: SwitchableWindow) async -> Bool {
+        let elementBox = window.accessibilityElement.map(AXElementBox.init(element:))
+        let pid = window.processIdentifier
+        let windowIdentifier = window.windowIdentifier
+
+        return await Task.detached(priority: .userInitiated) {
+            let targetElement: AXUIElement?
+            if let existing = elementBox?.element {
+                targetElement = existing
+            } else if let windowIdentifier {
+                targetElement = AccessibilityWindowResolver.resolve(
+                    processIdentifier: pid,
+                    windowIdentifier: windowIdentifier
+                )
+            } else {
+                targetElement = nil
+            }
+            guard let targetElement else { return false }
+            AXUIElementSetMessagingTimeout(targetElement, 0.1)
+            guard let closeButton = WindowDiscoveryWorker.copyAttribute(
+                targetElement,
+                attribute: kAXCloseButtonAttribute as CFString,
+                as: AXUIElement.self
+            ) else {
+                return false
+            }
+            AXUIElementSetMessagingTimeout(closeButton, 0.1)
+            return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
+        }.value
+    }
+
     public func pruneTerminatedProcess(_ processIdentifier: pid_t) {
+        terminatedProcesses.insert(processIdentifier)
+        iconCache.removeValue(forKey: processIdentifier)
         let deadWindowIDs = previewProcessByWindow.compactMap {
             $0.value == processIdentifier ? $0.key : nil
         }
         for windowID in deadWindowIDs {
-            previewCache.removeValue(forKey: windowID)
-            previewProcessByWindow.removeValue(forKey: windowID)
+            removeCachedPreview(for: windowID)
         }
     }
 
-    private func pressCloseButton(on element: AXUIElement) {
-        guard let closeButton = WindowDiscoveryWorker.copyAttribute(
-            element,
-            attribute: kAXCloseButtonAttribute as CFString,
-            as: AXUIElement.self
-        ) else {
-            return
+    @discardableResult
+    private func storePreview(
+        _ image: NSImage,
+        for windowID: CGWindowID,
+        processIdentifier: pid_t?,
+        sequence: UInt64
+    ) -> Bool {
+        if let existingSequence = previewSequenceByWindow[windowID], sequence < existingSequence {
+            return false
         }
-        AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+        previewCache[windowID] = image
+        previewSequenceByWindow[windowID] = sequence
+        if let processIdentifier {
+            previewProcessByWindow[windowID] = processIdentifier
+        }
+        if let index = previewOrder.firstIndex(of: windowID) {
+            previewOrder.remove(at: index)
+        }
+        previewOrder.append(windowID)
+        while previewCache.count > Self.maximumPreviewCacheEntries, !previewOrder.isEmpty {
+            let evicted = previewOrder.removeFirst()
+            if evicted != windowID {
+                previewCache.removeValue(forKey: evicted)
+                previewProcessByWindow.removeValue(forKey: evicted)
+                previewSequenceByWindow.removeValue(forKey: evicted)
+            }
+        }
+        return true
+    }
+
+    private func removeCachedPreview(for windowID: CGWindowID) {
+        previewCache.removeValue(forKey: windowID)
+        previewProcessByWindow.removeValue(forKey: windowID)
+        previewSequenceByWindow.removeValue(forKey: windowID)
+        if let index = previewOrder.firstIndex(of: windowID) {
+            previewOrder.remove(at: index)
+        }
     }
 
     private func focusAndRaise(_ window: SwitchableWindow) {
         guard let element = window.accessibilityElement else { return }
 
+        AXUIElementSetMessagingTimeout(element, 0.1)
         unminimize(window)
         AXUIElementSetAttributeValue(
             element,
@@ -906,6 +1320,7 @@ public final class MacWindowService: WindowService {
         )
 
         let applicationElement = AXUIElementCreateApplication(window.processIdentifier)
+        AXUIElementSetMessagingTimeout(applicationElement, 0.1)
         AXUIElementSetAttributeValue(
             applicationElement,
             kAXFocusedWindowAttribute as CFString,
@@ -916,6 +1331,7 @@ public final class MacWindowService: WindowService {
 
     private func unminimize(_ window: SwitchableWindow) {
         guard let element = window.accessibilityElement else { return }
+        AXUIElementSetMessagingTimeout(element, 0.1)
         AXUIElementSetAttributeValue(
             element,
             kAXMinimizedAttribute as CFString,
@@ -925,22 +1341,64 @@ public final class MacWindowService: WindowService {
 
     private func raise(_ window: SwitchableWindow) {
         guard let element = window.accessibilityElement else { return }
+        AXUIElementSetMessagingTimeout(element, 0.1)
         AXUIElementPerformAction(element, kAXRaiseAction as CFString)
     }
 
-    private func snapshotRunningApplications() -> [RunningAppSnapshot] {
+    private func snapshotRunningApplications(
+        processIdentifier: pid_t?
+    ) -> (snapshots: [RunningAppSnapshot], allProcessIdentifiers: Set<pid_t>) {
         let currentPID = ProcessInfo.processInfo.processIdentifier
-        return NSWorkspace.shared.runningApplications.map { app in
-            RunningAppSnapshot(
-                processIdentifier: app.processIdentifier,
-                localizedName: app.localizedName ?? "Application",
-                kind: applicationKind(for: app.activationPolicy),
-                bundleIdentifier: app.bundleIdentifier,
+        let runningApps = NSWorkspace.shared.runningApplications
+        var allPIDs: Set<pid_t> = []
+        allPIDs.reserveCapacity(runningApps.count)
+        var snapshots: [RunningAppSnapshot] = []
+
+        for app in runningApps {
+            let pid = app.processIdentifier
+            allPIDs.insert(pid)
+            if let processIdentifier, pid != processIdentifier {
+                continue
+            }
+
+            let kind = applicationKind(for: app.activationPolicy)
+            let isCurrent = pid == currentPID
+            let bundleIdentifier = app.bundleIdentifier
+            // Skip ineligible background daemons before touching app.icon so login
+            // and Dock hover never load dozens of unused icons on the main thread.
+            guard WindowApplicationEligibility.shouldInclude(
+                isCurrentApplication: isCurrent,
                 isTerminated: app.isTerminated,
-                isCurrentApplication: app.processIdentifier == currentPID,
-                icon: NSImageBox(image: app.icon ?? Self.cachedFallbackAppIcon)
+                kind: kind,
+                ownsWindowServerRecord: true,
+                bundleIdentifier: bundleIdentifier
+            ) else {
+                continue
+            }
+
+            let icon: NSImage
+            if let cachedIcon = iconCache[pid] {
+                icon = cachedIcon
+            } else {
+                let resolved = app.icon ?? Self.cachedFallbackAppIcon
+                iconCache[pid] = resolved
+                icon = resolved
+            }
+
+            snapshots.append(
+                RunningAppSnapshot(
+                    processIdentifier: pid,
+                    localizedName: app.localizedName ?? "Application",
+                    kind: kind,
+                    bundleIdentifier: bundleIdentifier,
+                    isTerminated: app.isTerminated,
+                    isCurrentApplication: isCurrent,
+                    icon: NSImageBox(image: icon)
+                )
             )
         }
+
+        return (snapshots, allPIDs)
     }
 
     private func applicationKind(
@@ -980,8 +1438,14 @@ public final class MacWindowService: WindowService {
             cursor: cursorSnapshot
         )
         let currentIdentifiers = Set(records.map(\.identifier))
-        let recordsByIdentifier = Dictionary(uniqueKeysWithValues: records.map { ($0.identifier, $0) })
-        let frontToBackOrder = Dictionary(uniqueKeysWithValues: records.map { ($0.identifier, $0.order) })
+        let recordsByIdentifier = Dictionary(
+            records.map { ($0.identifier, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let frontToBackOrder = Dictionary(
+            records.map { ($0.identifier, $0.order) },
+            uniquingKeysWith: { min($0, $1) }
+        )
         let recordOwnerPIDs = Set(records.map(\.processIdentifier))
         let recordIdentifiersByProcess = Dictionary(grouping: records, by: \.processIdentifier)
             .mapValues { Set($0.map(\.identifier)) }
@@ -993,6 +1457,7 @@ public final class MacWindowService: WindowService {
         var scanCache = scanCacheSnapshot
         var descriptors: [DiscoveredWindowDescriptor] = []
         var seenIdentifiers: Set<CGWindowID> = []
+        var excludedIdentifiers: Set<CGWindowID> = []
         var accessoryUpdates: [(pid_t, Set<CGWindowID>, Bool)] = []
 
         for app in appSnapshots where
@@ -1027,7 +1492,8 @@ public final class MacWindowService: WindowService {
             )
             descriptors.append(contentsOf: scan.windows)
             seenIdentifiers.formUnion(scan.seenIdentifiers)
-            if scan.isAccessory {
+            excludedIdentifiers.formUnion(scan.excludedIdentifiers)
+            if scan.isAccessory, scan.axSucceeded {
                 accessoryUpdates.append((
                     scan.processIdentifier,
                     scan.appRecordIdentifiers,
@@ -1039,9 +1505,11 @@ public final class MacWindowService: WindowService {
         descriptors.append(contentsOf: WindowDiscoveryWorker.fallbackDescriptors(
             records: records,
             seenIdentifiers: seenIdentifiers,
+            excludedIdentifiers: excludedIdentifiers,
             appsByPID: appsByPID,
             frontToBackOrder: frontToBackOrder
         ))
+        descriptors = WindowDiscoveryWorker.deduplicate(descriptors)
 
         var capturedPreviews: [CGWindowID: CGImageBox] = [:]
         if screenCaptureGranted {
@@ -1065,7 +1533,8 @@ public final class MacWindowService: WindowService {
         }
 
         let recordProcessByWindow = Dictionary(
-            uniqueKeysWithValues: records.map { ($0.identifier, $0.processIdentifier) }
+            records.map { ($0.identifier, $0.processIdentifier) },
+            uniquingKeysWith: { first, _ in first }
         )
 
         return AsyncDiscoveryOutput(
@@ -1088,7 +1557,9 @@ public final class MacWindowService: WindowService {
         cachedPreviewIdentifiers: Set<CGWindowID>,
         scanCacheSnapshot: AccessoryWindowScanCache,
         cursorSnapshot: Int,
-        screenCaptureGranted: Bool
+        screenCaptureGranted: Bool,
+        priority: TaskPriority,
+        maxConcurrentPreviewCaptures: Int
     ) async -> AsyncDiscoveryOutput {
         let records = WindowDiscoveryWorker.coreGraphicsWindowRecords().filter {
             processIdentifier == nil || $0.processIdentifier == processIdentifier
@@ -1101,8 +1572,14 @@ public final class MacWindowService: WindowService {
             cursor: cursorSnapshot
         )
         let currentIdentifiers = Set(records.map(\.identifier))
-        let recordsByIdentifier = Dictionary(uniqueKeysWithValues: records.map { ($0.identifier, $0) })
-        let frontToBackOrder = Dictionary(uniqueKeysWithValues: records.map { ($0.identifier, $0.order) })
+        let recordsByIdentifier = Dictionary(
+            records.map { ($0.identifier, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let frontToBackOrder = Dictionary(
+            records.map { ($0.identifier, $0.order) },
+            uniquingKeysWith: { min($0, $1) }
+        )
         let recordOwnerPIDs = Set(records.map(\.processIdentifier))
         let recordIdentifiersByProcess = Dictionary(grouping: records, by: \.processIdentifier)
             .mapValues { Set($0.map(\.identifier)) }
@@ -1143,7 +1620,7 @@ public final class MacWindowService: WindowService {
         ) { group in
             for app in eligibleApps {
                 let appRecordIDs = recordIdentifiersByProcess[app.processIdentifier] ?? []
-                group.addTask(priority: .userInitiated) {
+                group.addTask(priority: priority) {
                     WindowDiscoveryWorker.scanApp(
                         app,
                         includeMinimized: includeMinimized,
@@ -1165,11 +1642,13 @@ public final class MacWindowService: WindowService {
 
         var descriptors: [DiscoveredWindowDescriptor] = []
         var seenIdentifiers: Set<CGWindowID> = []
+        var excludedIdentifiers: Set<CGWindowID> = []
         var accessoryUpdates: [(pid_t, Set<CGWindowID>, Bool)] = []
         for scan in scanResults {
             descriptors.append(contentsOf: scan.windows)
             seenIdentifiers.formUnion(scan.seenIdentifiers)
-            if scan.isAccessory {
+            excludedIdentifiers.formUnion(scan.excludedIdentifiers)
+            if scan.isAccessory, scan.axSucceeded {
                 accessoryUpdates.append((
                     scan.processIdentifier,
                     scan.appRecordIdentifiers,
@@ -1181,12 +1660,14 @@ public final class MacWindowService: WindowService {
         descriptors.append(contentsOf: WindowDiscoveryWorker.fallbackDescriptors(
             records: records,
             seenIdentifiers: seenIdentifiers,
+            excludedIdentifiers: excludedIdentifiers,
             appsByPID: appsByPID,
             frontToBackOrder: frontToBackOrder
         ))
+        descriptors = WindowDiscoveryWorker.deduplicate(descriptors)
 
         let capturedPreviews: [CGWindowID: CGImageBox]
-        if screenCaptureGranted {
+        if screenCaptureGranted, !Task.isCancelled {
             var captureTargets: [(CGWindowID, CGRect)] = []
             var plannedIDs: Set<CGWindowID> = []
             for descriptor in descriptors {
@@ -1201,14 +1682,17 @@ public final class MacWindowService: WindowService {
             }
             capturedPreviews = await WindowDiscoveryWorker.capturePreviewsInParallel(
                 targets: captureTargets,
-                bestResolution: processIdentifier == nil
+                bestResolution: processIdentifier == nil,
+                priority: priority,
+                maxConcurrency: maxConcurrentPreviewCaptures
             )
         } else {
             capturedPreviews = [:]
         }
 
         let recordProcessByWindow = Dictionary(
-            uniqueKeysWithValues: records.map { ($0.identifier, $0.processIdentifier) }
+            records.map { ($0.identifier, $0.processIdentifier) },
+            uniquingKeysWith: { first, _ in first }
         )
 
         return AsyncDiscoveryOutput(
@@ -1225,11 +1709,22 @@ public final class MacWindowService: WindowService {
     private func finalizeDiscovery(
         output: AsyncDiscoveryOutput,
         processIdentifier: pid_t?,
-        runningProcessIdentifiers: Set<pid_t>
+        runningProcessIdentifiers: Set<pid_t>,
+        captureSequence: UInt64? = nil,
+        initialPreviewSnapshot: [CGWindowID: NSImage] = [:]
     ) -> [SwitchableWindow] {
+        // Validate against live running applications NOW (not the pre-async snapshot)
+        // so processes that terminated while async discovery was in flight are never
+        // resurrected into the cache or window list.
+        let liveRunningPIDs = Set(
+            NSWorkspace.shared.runningApplications
+                .filter { !$0.isTerminated }
+                .map(\.processIdentifier)
+        )
+        terminatedProcesses = terminatedProcesses.filter { !liveRunningPIDs.contains($0) }
         previewRefreshCursor = output.nextPreviewRefreshCursor
-        accessoryWindowScanCache.retain(processIdentifiers: runningProcessIdentifiers)
-        for (pid, ids, found) in output.accessoryUpdates {
+        accessoryWindowScanCache.retain(processIdentifiers: liveRunningPIDs)
+        for (pid, ids, found) in output.accessoryUpdates where liveRunningPIDs.contains(pid) {
             accessoryWindowScanCache.recordResult(
                 processIdentifier: pid,
                 windowIdentifiers: ids,
@@ -1237,25 +1732,63 @@ public final class MacWindowService: WindowService {
             )
         }
 
-        if processIdentifier == nil {
-            previewCache = previewCache.filter { output.currentIdentifiers.contains($0.key) }
-            previewProcessByWindow = previewProcessByWindow.filter {
-                output.currentIdentifiers.contains($0.key)
+        if let processIdentifier {
+            // Prune closed windows belonging to the scanned PID so Dock-only usage
+            // never leaks obsolete preview bitmaps.
+            let staleIDs = previewProcessByWindow.compactMap { windowID, ownerPID in
+                ownerPID == processIdentifier && !output.currentIdentifiers.contains(windowID)
+                    ? windowID
+                    : nil
             }
+            for staleID in staleIDs {
+                removeCachedPreview(for: staleID)
+            }
+        } else {
+            let staleIDs = previewCache.keys.filter { !output.currentIdentifiers.contains($0) }
+            for staleID in staleIDs {
+                removeCachedPreview(for: staleID)
+            }
+            iconCache = iconCache.filter { liveRunningPIDs.contains($0.key) }
         }
 
+        let sequence = captureSequence ?? PreviewCaptureClock.next()
+
+        // Retain images that existed when capture planning started, merged with
+        // newer cache entries, so concurrent eviction above 64 windows never drops
+        // valid windows from the returned list.
+        var discoveryImages = initialPreviewSnapshot
+            .filter { output.currentIdentifiers.contains($0.key) }
+            .merging(previewCache) { _, current in current }
         for (windowID, imageBox) in output.capturedPreviews {
-            previewCache[windowID] = NSImage(
+            let ownerPID = output.recordProcessByWindow[windowID]
+            if let ownerPID, !liveRunningPIDs.contains(ownerPID) || terminatedProcesses.contains(ownerPID) {
+                continue
+            }
+            let image = NSImage(
                 cgImage: imageBox.image,
                 size: NSSize(width: imageBox.image.width, height: imageBox.image.height)
             )
-            if let pid = output.recordProcessByWindow[windowID] {
-                previewProcessByWindow[windowID] = pid
+            let accepted = storePreview(
+                image,
+                for: windowID,
+                processIdentifier: ownerPID,
+                sequence: sequence
+            )
+            if accepted {
+                discoveryImages[windowID] = image
+            } else if let newer = previewCache[windowID] {
+                discoveryImages[windowID] = newer
             }
         }
 
         let windows: [SwitchableWindow] = output.descriptors.compactMap { descriptor in
-            let preview = descriptor.windowIdentifier.flatMap { previewCache[$0] }
+            guard
+                liveRunningPIDs.contains(descriptor.processIdentifier),
+                !terminatedProcesses.contains(descriptor.processIdentifier)
+            else {
+                return nil
+            }
+            let preview = descriptor.windowIdentifier.flatMap { discoveryImages[$0] }
             guard WindowPresentationFilter.shouldInclude(
                 hasPreview: preview != nil,
                 screenCaptureGranted: output.screenCaptureGranted
@@ -1271,6 +1804,7 @@ public final class MacWindowService: WindowService {
                 windowTitle: descriptor.windowTitle,
                 preview: preview,
                 isMinimized: descriptor.isMinimized,
+                isOnscreen: descriptor.isOnscreen,
                 bounds: descriptor.bounds,
                 accessibilityElement: descriptor.accessibilityElement?.element
             )

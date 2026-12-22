@@ -15,6 +15,7 @@ final class SwitcherViewModel: ObservableObject {
     @Published var isDockPreview = false
     @Published var showsCloseButtons = false
     @Published var needsVerticalScroll = false
+    @Published var needsHorizontalScroll = false
 
     var selectedWindow: SwitchableWindow? {
         windows.indices.contains(selectedIndex) ? windows[selectedIndex] : nil
@@ -35,29 +36,13 @@ struct SwitcherView: View {
             if model.windows.isEmpty {
                 emptyState
             } else if model.isDockPreview {
-                HStack(spacing: DockWindowPreviewLayout.cardSpacing) {
-                    ForEach(Array(model.windows.enumerated()), id: \.element.id) {
-                        index,
-                        window in
-                        windowCard(
-                            window: window,
-                            index: index,
-                            cardWidth: DockWindowPreviewLayout.cardWidth(
-                                windowSize: window.bounds.size,
-                                previewHeight: model.previewHeight
-                            )
-                        )
-                        .overlay(alignment: .trailing) {
-                            if index < model.windows.count - 1 {
-                                Rectangle()
-                                    .fill(
-                                        colorScheme == .dark
-                                            ? .white.opacity(0.10)
-                                            : .black.opacity(0.10)
-                                    )
-                                    .frame(width: 1)
-                            }
+                Group {
+                    if model.needsHorizontalScroll {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            dockRow
                         }
+                    } else {
+                        dockRow
                     }
                 }
                 .clipShape(
@@ -70,8 +55,15 @@ struct SwitcherView: View {
                 )
                 .padding(DockWindowPreviewLayout.panelPadding)
             } else if model.needsVerticalScroll {
-                ScrollView(.vertical, showsIndicators: false) {
-                    windowGrid
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        windowGrid
+                    }
+                    .onChange(of: model.selectedIndex) { _ in
+                        if let selectedID = model.selectedWindow?.id {
+                            proxy.scrollTo(selectedID, anchor: .center)
+                        }
+                    }
                 }
             } else {
                 windowGrid
@@ -81,6 +73,34 @@ struct SwitcherView: View {
         .background {
             if !model.isDockPreview {
                 backdrop
+            }
+        }
+    }
+
+    private var dockRow: some View {
+        HStack(spacing: DockWindowPreviewLayout.cardSpacing) {
+            ForEach(Array(model.windows.enumerated()), id: \.element.id) {
+                index,
+                window in
+                windowCard(
+                    window: window,
+                    index: index,
+                    cardWidth: DockWindowPreviewLayout.cardWidth(
+                        windowSize: window.bounds.size,
+                        previewHeight: model.previewHeight
+                    )
+                )
+                .overlay(alignment: .trailing) {
+                    if index < model.windows.count - 1 {
+                        Rectangle()
+                            .fill(
+                                colorScheme == .dark
+                                    ? .white.opacity(0.10)
+                                    : .black.opacity(0.10)
+                            )
+                            .frame(width: 1)
+                    }
+                }
             }
         }
     }
@@ -328,7 +348,7 @@ private struct WindowCard: View {
                     height: displayedPreviewHeight
                 )
 
-            if !window.isMinimized, window.windowIdentifier != nil, liveStreamManager != nil {
+            if !window.isMinimized, window.isOnscreen, window.windowIdentifier != nil, liveStreamManager != nil {
                 LivePreviewSurfaceView(
                     windowIdentifier: window.windowIdentifier,
                     shouldFit: shouldFitPreview,

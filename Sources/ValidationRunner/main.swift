@@ -305,6 +305,28 @@ enum ValidationRunner {
             ),
             "Menu bar clicks should bypass Dock Accessibility hit-testing"
         )
+        let bottomDockGeometries = [
+            DockScreenGeometry(
+                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+                visibleFrame: CGRect(x: 0, y: 33, width: 1728, height: 1010)
+            ),
+        ]
+        expect(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 800, y: 1075),
+                screenGeometries: bottomDockGeometries,
+                origin: .topLeft
+            ),
+            "Bottom Dock clicks should match detected bottom Dock edge"
+        )
+        expect(
+            !DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 20, y: 500),
+                screenGeometries: bottomDockGeometries,
+                origin: .topLeft
+            ),
+            "Left-edge clicks must bypass Dock hit-testing when Dock is on the bottom"
+        )
     }
 
     private static func validatePreviewDimensions() {

@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentSettings: SwitcherSettings = .default
     private var switcherController: SwitcherController!
     private var statusItemController: StatusItemController!
-    private var preferencesController: PreferencesWindowController!
+    private var preferencesController: PreferencesWindowController?
     private var dockHoverTask: Task<Void, Never>?
     private var dockDismissTask: Task<Void, Never>?
     private var hoveredDockProcessIdentifier: pid_t?
@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyDevelopmentIcon()
         currentSettings = settingsStore.load()
+        let permissions = permissionsService.snapshot()
 
         switcherController = SwitcherController(
             windowService: windowService,
@@ -36,6 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         switcherController.onDockPreviewVisibilityChanged = { [weak self] visible in
             self?.dockInteractionMonitor.setPreviewVisible(visible)
+        }
+        switcherController.onDockPanelFrameChanged = { [weak self] frame in
+            self?.dockInteractionMonitor.setPreviewPanelFrame(frame)
         }
 
         activeWindowObserver.onActiveWindowChanged = { [weak self] in
@@ -49,14 +53,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didTerminateApplicationNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(workspaceActiveSpaceDidChange),
+            name: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil
+        )
         statusItemController = StatusItemController(
             settingsStore: settingsStore,
             permissionsService: permissionsService,
-            delegate: self
-        )
-        preferencesController = PreferencesWindowController(
-            settingsStore: settingsStore,
-            permissionsService: permissionsService,
+            initialPermissions: permissions,
             delegate: self
         )
 
@@ -72,11 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        startMonitorIfEnabled()
-        startDockMonitorIfEnabled()
-
-        let permissions = permissionsService.snapshot()
         if permissions.canRunSwitcher {
+            startMonitorIfEnabled(presentFailureAlert: false)
+            startDockMonitorIfEnabled(presentFailureAlert: false)
             switcherController.warmCacheInBackground()
         }
         if ProcessInfo.processInfo.arguments.contains("--preview") {
@@ -88,16 +92,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 || !permissions.canRunSwitcher
                 || permissions.screenRecording != .granted
         {
-            preferencesController.showWindow(nil)
-            preferencesController.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            presentPreferencesWindow()
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         activeWindowObserver.refreshAttachment()
+        let permissions = permissionsService.snapshot()
+        if permissions.canRunSwitcher {
+            startMonitorIfEnabled(presentFailureAlert: false)
+            startDockMonitorIfEnabled(presentFailureAlert: false)
+        }
         preferencesController?.refresh()
-        statusItemController?.refresh()
+        statusItemController?.refresh(permissions: permissions)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -120,7 +127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func startMonitorIfEnabled() {
+    @objc
+    private func workspaceActiveSpaceDidChange(_ notification: Notification) {
+        cancelDockHover()
+        switcherController.dismissDockPreview()
+    }
+
+    private func startMonitorIfEnabled(presentFailureAlert: Bool = true) {
         guard currentSettings.isEnabled else {
             commandTabMonitor.stop()
             return
@@ -130,11 +143,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try commandTabMonitor.start()
         } catch {
             switcherLog(error.localizedDescription)
-            presentError(error)
+            if presentFailureAlert {
+                presentError(error)
+            }
         }
     }
 
-    private func startDockMonitorIfEnabled() {
+    private func startDockMonitorIfEnabled(presentFailureAlert: Bool = true) {
         guard currentSettings.dockWindowPreviewsEnabled else {
             dockInteractionMonitor.stop()
             cancelDockHover()
@@ -146,7 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try dockInteractionMonitor.start()
         } catch {
             switcherLog(error.localizedDescription)
-            presentError(error)
+            if presentFailureAlert {
+                presentError(error)
+            }
         }
     }
 
@@ -166,45 +183,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleDockHover(_ target: DockApplicationTarget?) {
-        guard Date() >= suppressDockHoverUntil else { return }
+        // Never allow passive Dock hovering to hijack an active Command-Tab session.
+        if switcherController.isShowingGlobalSwitcher {
+            cancelDockHover()
+            return
+        }
 
-        guard
-            let target,
-            let application = runningApplication(for: target)
-        else {
+        guard let target else {
+            // Always honor pointer exit even during post-click suppression so a
+            // multi-window picker opened by click still dismisses when leaving it.
             hoveredDockProcessIdentifier = nil
             cancelPendingDockHover()
+            switcherController.cancelPendingDockLoad()
+            scheduleDockDismissal()
+            return
+        }
+
+        guard let application = runningApplication(for: target) else {
+            hoveredDockProcessIdentifier = nil
+            cancelPendingDockHover()
+            switcherController.cancelPendingDockLoad()
             scheduleDockDismissal()
             return
         }
 
         let processIdentifier = application.processIdentifier
+        let anchorPoint = target.iconFrame.map {
+            NSPoint(x: $0.midX, y: $0.midY)
+        } ?? NSEvent.mouseLocation
         hoveredDockProcessIdentifier = processIdentifier
         dockDismissTask?.cancel()
         dockDismissTask = nil
 
         if switcherController.isShowingDockWindows(processIdentifier: processIdentifier) {
             cancelPendingDockHover()
+            switcherController.cancelPendingDockLoad()
             return
         }
+
+        let remainingSuppression = suppressDockHoverUntil.timeIntervalSinceNow
+        // When a Dock preview is already visible (and not suppressed after click),
+        // switch icons immediately with zero artificial delay.
+        if remainingSuppression <= 0, switcherController.isShowingAnyDockPreview {
+            cancelPendingDockHover()
+            switcherController.showDockWindows(
+                processIdentifier: processIdentifier,
+                iconFrame: target.iconFrame,
+                anchorPoint: anchorPoint
+            )
+            return
+        }
+
         guard pendingDockHoverProcessIdentifier != processIdentifier else { return }
 
+        let delaySeconds = max(DockPreviewTiming.hoverIntentDelay, remainingSuppression)
         cancelPendingDockHover()
         pendingDockHoverProcessIdentifier = processIdentifier
         dockHoverTask = Task { @MainActor [weak self] in
             try? await Task.sleep(
-                nanoseconds: UInt64(DockPreviewTiming.hoverIntentDelay * 1_000_000_000)
+                nanoseconds: UInt64(max(0, delaySeconds) * 1_000_000_000)
             )
             guard
                 !Task.isCancelled,
                 let self,
+                !self.switcherController.isShowingGlobalSwitcher,
                 self.hoveredDockProcessIdentifier == processIdentifier
             else {
                 return
             }
             self.pendingDockHoverProcessIdentifier = nil
             self.dockHoverTask = nil
-            _ = self.switcherController.showDockWindows(processIdentifier: processIdentifier)
+            self.switcherController.showDockWindows(
+                processIdentifier: processIdentifier,
+                iconFrame: target.iconFrame,
+                anchorPoint: anchorPoint
+            )
         }
     }
 
@@ -219,8 +272,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        let anchorPoint = target.iconFrame.map {
+            NSPoint(x: $0.midX, y: $0.midY)
+        } ?? NSEvent.mouseLocation
         switch switcherController.handleDockClick(
-            processIdentifier: application.processIdentifier
+            processIdentifier: application.processIdentifier,
+            iconFrame: target.iconFrame,
+            anchorPoint: anchorPoint
         ) {
         case .noWindows:
             reopenApplication(at: target.bundleURL)
@@ -292,14 +350,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshPermissionUI() {
         activeWindowObserver.refreshAttachment()
-        preferencesController.refresh()
-        statusItemController.refresh()
+        let permissions = permissionsService.snapshot()
+        if permissions.canRunSwitcher {
+            startMonitorIfEnabled(presentFailureAlert: false)
+            startDockMonitorIfEnabled(presentFailureAlert: false)
+        }
+        preferencesController?.refresh()
+        statusItemController.refresh(permissions: permissions)
+    }
+
+    private func presentPreferencesWindow() {
+        let controller = preferencesController ?? {
+            let created = PreferencesWindowController(
+                settingsStore: settingsStore,
+                permissionsService: permissionsService,
+                delegate: self
+            )
+            preferencesController = created
+            return created
+        }()
+        controller.refresh()
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func applyDevelopmentIcon() {
+        guard !LaunchAtStartupAvailability.isAvailable(bundleURL: Bundle.main.bundleURL) else {
+            return
+        }
         let iconURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("Resources/AppIcon.png")
-        if let icon = NSImage(contentsOf: iconURL) {
+        if FileManager.default.fileExists(atPath: iconURL.path),
+           let icon = NSImage(contentsOf: iconURL)
+        {
             NSApp.applicationIconImage = icon
         }
     }
@@ -311,9 +395,7 @@ extension AppDelegate: StatusItemControllerDelegate {
     }
 
     func showPreferences() {
-        preferencesController.showWindow(nil)
-        preferencesController.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        presentPreferencesWindow()
     }
 
     func setSwitcherEnabled(_ enabled: Bool) {
@@ -323,7 +405,7 @@ extension AppDelegate: StatusItemControllerDelegate {
             try settingsStore.save(settings)
             currentSettings = settings
             startMonitorIfEnabled()
-            preferencesController.refresh()
+            preferencesController?.refresh()
             statusItemController.refresh()
         } catch {
             presentError(error)

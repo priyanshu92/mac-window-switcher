@@ -358,16 +358,25 @@ public enum DockPointerInteraction {
     public static func action(
         button: DockPointerButton,
         controlPressed: Bool,
-        contextMenuActive: Bool = false
+        contextMenuActive: Bool = false,
+        commandPressed: Bool = false,
+        optionPressed: Bool = false,
+        shiftPressed: Bool = false
     ) -> DockPointerAction {
         if contextMenuActive {
             return .ignore
         }
         switch button {
         case .primary:
-            return controlPressed
-                ? .dismissForContextMenu
-                : .handlePrimaryClick
+            if controlPressed {
+                return .dismissForContextMenu
+            }
+            // Preserve native Dock modified clicks (Cmd-click Show in Finder,
+            // Option-click hide others, Shift-click).
+            if commandPressed || optionPressed || shiftPressed {
+                return .ignore
+            }
+            return .handlePrimaryClick
         case .secondary:
             return .dismissForContextMenu
         case .other:
@@ -385,9 +394,9 @@ public enum DockPointerInteraction {
         keyCode: Int64,
         contextMenuActive: Bool
     ) -> Bool {
-        // Pressing Escape (keyCode 53) dismisses a native Dock context menu without
-        // producing a mouse-down event.
-        contextMenuActive && keyCode == 53
+        // Escape (53) cancels and Return (36) / Enter (76) commits a native Dock
+        // context menu without producing a mouse-down event.
+        contextMenuActive && (keyCode == 53 || keyCode == 36 || keyCode == 76)
     }
 }
 

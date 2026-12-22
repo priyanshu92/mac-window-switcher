@@ -6,9 +6,15 @@ import Foundation
 
 public struct DockApplicationTarget: Equatable, Sendable {
     public let bundleURL: URL
+    public let iconFrame: CGRect?
 
-    public init(bundleURL: URL) {
+    public init(bundleURL: URL, iconFrame: CGRect? = nil) {
         self.bundleURL = bundleURL
+        self.iconFrame = iconFrame
+    }
+
+    public static func == (lhs: DockApplicationTarget, rhs: DockApplicationTarget) -> Bool {
+        lhs.bundleURL == rhs.bundleURL
     }
 }
 
@@ -18,14 +24,59 @@ public enum DockInteractionEvent: Equatable, Sendable {
     case contextMenu
 }
 
+private struct DockAXElementBox: @unchecked Sendable {
+    let element: AXUIElement
+}
+
+private struct PendingDockPrimaryPress {
+    let id: UInt64
+    let location: CGPoint
+    let timestamp: ContinuousClock.Instant
+    let target: DockApplicationTarget
+    let flags: CGEventFlags
+    let clickState: Int64
+}
+
+private enum DockHitTestResult {
+    case target(DockApplicationTarget, DockAXElementBox)
+    case none
+    case staleDockProcess
+}
+
+private enum DockMenuPresence: Sendable {
+    case open
+    case closed
+    case unknown
+}
+
 private final class DockTapState: @unchecked Sendable {
+    // Sentinel written to eventSourceUserData so re-posted mouse-down events for
+    // native Dock icon dragging / press-and-hold bypass our own event tap.
+    private static let syntheticPassthroughTag: Int64 = 0x5753_444F_434B
+    private static let dragDistanceThreshold: CGFloat = 6
+    private static let holdDurationSeconds: CFTimeInterval = 0.35
+    private static let holdDurationThreshold: Duration = .milliseconds(350)
+
     private let lock = NSLock()
     private var handler: (@Sendable (DockInteractionEvent) -> Void)?
+    private var staleDockHandler: (@Sendable () -> Void)?
+    private var menuInteractionHandler: (@Sendable (UInt64) -> Void)?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var runLoop: CFRunLoop?
+    private var holdTimer: CFRunLoopTimer?
     private var contextMenuActive = false
-    private var cgScreenFrames: [CGRect] = []
+    private var contextMenuGeneration: UInt64 = 0
+    private var contextMenuOpenedAt: ContinuousClock.Instant?
+    private var contextMenuSeenOpen = false
+    private var contextMenuOwnerElement: DockAXElementBox?
+    private var cgScreenGeometries: [DockScreenGeometry] = []
+    private var primaryScreenHeight: CGFloat?
+    private var previewPanelFrameCG: CGRect?
+    private var dockProcessIdentifier: pid_t?
+    private var configuredDockEdge: DockEdge?
+    private var nextPrimaryPressID: UInt64 = 0
+    private var pendingPrimaryPress: PendingDockPrimaryPress?
 
     var isRunning: Bool {
         lock.lock()
@@ -39,21 +90,126 @@ private final class DockTapState: @unchecked Sendable {
         return contextMenuActive
     }
 
+    func contextMenuSnapshot() -> (
+        active: Bool,
+        generation: UInt64,
+        owner: DockAXElementBox?,
+        openedAt: ContinuousClock.Instant?,
+        seenOpen: Bool
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (
+            contextMenuActive,
+            contextMenuGeneration,
+            contextMenuOwnerElement,
+            contextMenuOpenedAt,
+            contextMenuSeenOpen
+        )
+    }
+
+    var cachedDockProcessIdentifier: pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return dockProcessIdentifier
+    }
+
     func setHandler(_ handler: (@Sendable (DockInteractionEvent) -> Void)?) {
         lock.lock()
         self.handler = handler
         lock.unlock()
     }
 
-    func setContextMenuActive(_ active: Bool) {
+    func setStaleDockHandler(_ handler: (@Sendable () -> Void)?) {
         lock.lock()
-        contextMenuActive = active
+        staleDockHandler = handler
         lock.unlock()
     }
 
-    func updateScreenFrames(_ frames: [CGRect]) {
+    func setMenuInteractionHandler(_ handler: (@Sendable (UInt64) -> Void)?) {
         lock.lock()
-        cgScreenFrames = frames
+        menuInteractionHandler = handler
+        lock.unlock()
+    }
+
+    func setContextMenuActive(_ active: Bool, owner: DockAXElementBox? = nil) {
+        lock.lock()
+        contextMenuGeneration &+= 1
+        contextMenuActive = active
+        contextMenuOwnerElement = active ? owner : nil
+        contextMenuOpenedAt = active ? ContinuousClock.now : nil
+        contextMenuSeenOpen = false
+        lock.unlock()
+    }
+
+    func ensureContextMenuActive() {
+        lock.lock()
+        if !contextMenuActive {
+            contextMenuGeneration &+= 1
+            contextMenuActive = true
+            contextMenuOpenedAt = ContinuousClock.now
+            contextMenuSeenOpen = false
+        }
+        lock.unlock()
+    }
+
+    func markContextMenuSeenOpen(generation: UInt64) {
+        lock.lock()
+        if contextMenuActive, contextMenuGeneration == generation {
+            contextMenuSeenOpen = true
+        }
+        lock.unlock()
+    }
+
+    func clearContextMenuIfMatching(generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard contextMenuActive, contextMenuGeneration == generation else {
+            return false
+        }
+        contextMenuActive = false
+        contextMenuOwnerElement = nil
+        contextMenuOpenedAt = nil
+        contextMenuSeenOpen = false
+        return true
+    }
+
+    func clearContextMenuIfKeyMatches(_ keyCode: Int64) {
+        lock.lock()
+        if DockPointerInteraction.shouldClearContextMenu(
+            keyCode: keyCode,
+            contextMenuActive: contextMenuActive
+        ) {
+            contextMenuGeneration &+= 1
+            contextMenuActive = false
+            contextMenuOwnerElement = nil
+            contextMenuOpenedAt = nil
+            contextMenuSeenOpen = false
+        }
+        lock.unlock()
+    }
+
+    func updateDisplayConfiguration(
+        cgGeometries: [DockScreenGeometry],
+        primaryScreenHeight: CGFloat?,
+        configuredDockEdge: DockEdge?
+    ) {
+        lock.lock()
+        cgScreenGeometries = cgGeometries
+        self.primaryScreenHeight = primaryScreenHeight
+        self.configuredDockEdge = configuredDockEdge
+        lock.unlock()
+    }
+
+    func updatePreviewPanelFrameCG(_ frame: CGRect?) {
+        lock.lock()
+        previewPanelFrameCG = frame
+        lock.unlock()
+    }
+
+    func updateDockProcessIdentifier(_ processIdentifier: pid_t?) {
+        lock.lock()
+        dockProcessIdentifier = processIdentifier
         lock.unlock()
     }
 
@@ -76,39 +232,107 @@ private final class DockTapState: @unchecked Sendable {
         lock.lock()
         let tap = eventTap
         let currentRunLoop = runLoop
+        let timer = holdTimer
+        holdTimer = nil
         eventTap = nil
         runLoopSource = nil
         runLoop = nil
+        contextMenuGeneration &+= 1
         contextMenuActive = false
+        contextMenuOwnerElement = nil
+        contextMenuOpenedAt = nil
+        contextMenuSeenOpen = false
+        previewPanelFrameCG = nil
+        pendingPrimaryPress = nil
         lock.unlock()
+        if let timer {
+            CFRunLoopTimerInvalidate(timer)
+        }
         return (tap, currentRunLoop)
     }
 
     func handleEvent(
+        proxy: CGEventTapProxy,
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lock.lock()
             let tap = eventTap
+            let timer = holdTimer
+            holdTimer = nil
+            pendingPrimaryPress = nil
             lock.unlock()
+            if let timer {
+                CFRunLoopTimerInvalidate(timer)
+            }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
 
-        if type == .keyDown {
-            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-            lock.lock()
-            if DockPointerInteraction.shouldClearContextMenu(
-                keyCode: keyCode,
-                contextMenuActive: contextMenuActive
-            ) {
-                contextMenuActive = false
-            }
-            lock.unlock()
+        if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticPassthroughTag {
             return Unmanaged.passUnretained(event)
+        }
+
+        if type == .leftMouseDragged {
+            lock.lock()
+            guard let pending = pendingPrimaryPress else {
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+            let dx = event.location.x - pending.location.x
+            let dy = event.location.y - pending.location.y
+            let draggedFarEnough = hypot(dx, dy) >= Self.dragDistanceThreshold
+            let heldLongEnough = ContinuousClock.now - pending.timestamp >= Self.holdDurationThreshold
+            guard draggedFarEnough || heldLongEnough else {
+                // Suppress tiny sub-threshold jitter until we know whether this is
+                // a click or a drag so Dock never sees drag events before mouseDown.
+                lock.unlock()
+                return nil
+            }
+            pendingPrimaryPress = nil
+            let timer = holdTimer
+            holdTimer = nil
+            let callback = handler
+            lock.unlock()
+            if let timer {
+                CFRunLoopTimerInvalidate(timer)
+            }
+
+            // Deliver the original mouseDown strictly before this drag event so
+            // native Dock icon rearrangement / drag-out works seamlessly.
+            callback?(.hover(nil))
+            repostMouseDown(pending, via: proxy)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .leftMouseUp {
+            lock.lock()
+            guard let pending = pendingPrimaryPress else {
+                lock.unlock()
+                return Unmanaged.passUnretained(event)
+            }
+            pendingPrimaryPress = nil
+            let timer = holdTimer
+            holdTimer = nil
+            let callback = handler
+            lock.unlock()
+            if let timer {
+                CFRunLoopTimerInvalidate(timer)
+            }
+
+            let heldLongEnough = ContinuousClock.now - pending.timestamp >= Self.holdDurationThreshold
+            if heldLongEnough {
+                // Deliver mouseDown strictly before mouseUp via the tap proxy so
+                // slow clicks still activate cleanly in chronological order.
+                repostMouseDown(pending, via: proxy)
+                return Unmanaged.passUnretained(event)
+            }
+
+            callback?(.click(pending.target))
+            return nil
         }
 
         let button: DockPointerButton
@@ -122,52 +346,200 @@ private final class DockTapState: @unchecked Sendable {
         }
 
         lock.lock()
+        let previousTimer = holdTimer
+        holdTimer = nil
+        pendingPrimaryPress = nil
         let menuActive = contextMenuActive
-        if !DockPointerInteraction.shouldResolveDockTarget(contextMenuActive: menuActive) {
-            if type == .leftMouseDown {
-                contextMenuActive = false
-            }
-            lock.unlock()
+        let menuGen = contextMenuGeneration
+        let geometries = cgScreenGeometries
+        let primaryHeight = primaryScreenHeight
+        let panelFrameCG = previewPanelFrameCG
+        let fallbackEdge = configuredDockEdge
+        let dockPID = dockProcessIdentifier
+        let callback = handler
+        let staleCallback = staleDockHandler
+        let menuInteractionCallback = menuInteractionHandler
+        lock.unlock()
+        if let previousTimer {
+            CFRunLoopTimerInvalidate(previousTimer)
+        }
+
+        // Never swallow clicks aimed at our own Dock preview panel (for example,
+        // if an auto-hidden Dock sits beneath the panel edge).
+        if let panelFrameCG, panelFrameCG.contains(event.location) {
             return Unmanaged.passUnretained(event)
         }
-        let screenFrames = cgScreenFrames
-        let callback = handler
-        lock.unlock()
 
-        // Fast-reject clicks outside possible Dock edges before doing any
-        // Accessibility IPC so non-Dock clicks never wait on foreign apps.
+        if !DockPointerInteraction.shouldResolveDockTarget(contextMenuActive: menuActive) {
+            // Never run multi-level AX menu traversal synchronously inside the global
+            // mouse event tap. Pass the click through immediately and reconcile menu
+            // closure asynchronously via the single serialized menu probe.
+            if type == .leftMouseDown {
+                menuInteractionCallback?(menuGen)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Never query Accessibility until Dock is running and the click falls inside
+        // the Dock's edge strip. Querying Dock directly avoids IPC to foreign apps.
         guard
-            screenFrames.isEmpty
-                || DockEdgeFilter.isNearPossibleDockEdge(
+            let dockPID,
+            geometries.isEmpty
+                || DockEdgeFilter.isNearDock(
                     point: event.location,
-                    screenFrames: screenFrames,
-                    origin: .topLeft
-                ),
-            let target = DockAccessibilityResolver.applicationTarget(at: event.location)
+                    screenGeometries: geometries,
+                    origin: .topLeft,
+                    fallbackEdge: fallbackEdge
+                )
         else {
             return Unmanaged.passUnretained(event)
         }
 
+        let hitPoint = DockEdgeFilter.inwardClampedPoint(
+            event.location,
+            screenGeometries: geometries,
+            origin: .topLeft,
+            fallbackEdge: fallbackEdge
+        )
+        let screenFrame = geometries.first(where: { $0.frame.contains(event.location) })?.frame
+        let rawTarget: DockApplicationTarget
+        let hitElementBox: DockAXElementBox
+        switch DockAccessibilityResolver.applicationTarget(
+            at: hitPoint,
+            dockProcessIdentifier: dockPID,
+            screenFrameCG: screenFrame
+        ) {
+        case let .target(found, elementBox):
+            rawTarget = found
+            hitElementBox = elementBox
+        case .none:
+            return Unmanaged.passUnretained(event)
+        case .staleDockProcess:
+            staleCallback?()
+            return Unmanaged.passUnretained(event)
+        }
+
+        let target: DockApplicationTarget
+        if let cgFrame = rawTarget.iconFrame, let primaryHeight {
+            target = DockApplicationTarget(
+                bundleURL: rawTarget.bundleURL,
+                iconFrame: CGRect(
+                    x: cgFrame.origin.x,
+                    y: primaryHeight - cgFrame.maxY,
+                    width: cgFrame.width,
+                    height: cgFrame.height
+                )
+            )
+        } else {
+            target = rawTarget
+        }
+
+        let flags = event.flags
         switch DockPointerInteraction.action(
             button: button,
-            controlPressed: event.flags.contains(.maskControl),
-            contextMenuActive: false
+            controlPressed: flags.contains(.maskControl),
+            contextMenuActive: false,
+            commandPressed: flags.contains(.maskCommand),
+            optionPressed: flags.contains(.maskAlternate),
+            shiftPressed: flags.contains(.maskShift)
         ) {
         case .handlePrimaryClick:
-            // Suppressing the mouse-down is sufficient to prevent the Dock from
-            // activating an arbitrary app window. Mouse-up remains unmonitored so
-            // native context-menu commands receive their complete tracking sequence.
-            callback?(.click(target))
+            // Defer click commit until leftMouseUp while scheduling a 350ms
+            // hold timer on the tap run loop so stationary press-and-hold and
+            // icon dragging hand off smoothly to the native Dock.
+            let clickState = event.getIntegerValueField(.mouseEventClickState)
+            lock.lock()
+            nextPrimaryPressID &+= 1
+            let pressID = nextPrimaryPressID
+            let pending = PendingDockPrimaryPress(
+                id: pressID,
+                location: event.location,
+                timestamp: ContinuousClock.now,
+                target: target,
+                flags: flags,
+                clickState: clickState
+            )
+            pendingPrimaryPress = pending
+            let tapRunLoop = runLoop
+            lock.unlock()
+            scheduleHoldTimer(pressID: pressID, on: tapRunLoop)
             return nil
         case .dismissForContextMenu:
-            lock.lock()
-            contextMenuActive = true
-            lock.unlock()
+            setContextMenuActive(true, owner: hitElementBox)
             callback?(.contextMenu)
             return Unmanaged.passUnretained(event)
         case .ignore:
             return Unmanaged.passUnretained(event)
         }
+    }
+
+    private func scheduleHoldTimer(pressID: UInt64, on targetRunLoop: CFRunLoop?) {
+        guard let targetRunLoop else { return }
+        let fireDate = CFAbsoluteTimeGetCurrent() + Self.holdDurationSeconds
+        let timer = CFRunLoopTimerCreateWithHandler(
+            kCFAllocatorDefault,
+            fireDate,
+            0,
+            0,
+            0
+        ) { [weak self] _ in
+            self?.handleHoldTimeout(pressID: pressID)
+        }
+        guard let timer else { return }
+        lock.lock()
+        guard pendingPrimaryPress?.id == pressID else {
+            lock.unlock()
+            CFRunLoopTimerInvalidate(timer)
+            return
+        }
+        holdTimer = timer
+        lock.unlock()
+        CFRunLoopAddTimer(targetRunLoop, timer, .commonModes)
+    }
+
+    private func handleHoldTimeout(pressID: UInt64) {
+        lock.lock()
+        guard let pending = pendingPrimaryPress, pending.id == pressID else {
+            lock.unlock()
+            return
+        }
+        pendingPrimaryPress = nil
+        holdTimer = nil
+        let callback = handler
+        lock.unlock()
+
+        // Button has been held stationary for 350ms: hand mouseDown back to Dock
+        // while still held so native press-and-hold menu opens normally.
+        callback?(.hover(nil))
+        postMouseDownAsync(pending)
+    }
+
+    private func makeSyntheticMouseDown(from pending: PendingDockPrimaryPress) -> CGEvent? {
+        guard let synthetic = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: pending.location,
+            mouseButton: .left
+        ) else {
+            return nil
+        }
+        synthetic.flags = pending.flags
+        synthetic.setIntegerValueField(.mouseEventClickState, value: pending.clickState)
+        synthetic.setIntegerValueField(.eventSourceUserData, value: Self.syntheticPassthroughTag)
+        return synthetic
+    }
+
+    private func repostMouseDown(
+        _ pending: PendingDockPrimaryPress,
+        via proxy: CGEventTapProxy
+    ) {
+        guard let synthetic = makeSyntheticMouseDown(from: pending) else { return }
+        synthetic.tapPostEvent(proxy)
+    }
+
+    private func postMouseDownAsync(_ pending: PendingDockPrimaryPress) {
+        guard let synthetic = makeSyntheticMouseDown(from: pending) else { return }
+        synthetic.post(tap: .cgSessionEventTap)
     }
 }
 
@@ -179,7 +551,7 @@ private func dockEventCallback(
     event: CGEvent,
     refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    sharedDockTapState.handleEvent(type: type, event: event)
+    sharedDockTapState.handleEvent(proxy: proxy, type: type, event: event)
 }
 
 private enum DockAccessibilityResolver {
@@ -187,40 +559,50 @@ private enum DockAccessibilityResolver {
     // pointing to the application bundle:
     // https://developer.apple.com/documentation/applicationservices/1462077-axuielementcopyelementatposition
     private static let applicationDockItemSubrole = "AXApplicationDockItem"
+    private static let messagingTimeoutSeconds: Float = 0.05
+    private static let batchedItemAttributes: [String] = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        kAXURLAttribute,
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+    ]
 
-    static func applicationTarget(at point: CGPoint) -> DockApplicationTarget? {
-        let systemWideElement = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWideElement, 0.1)
+    static func applicationTarget(
+        at point: CGPoint,
+        dockProcessIdentifier: pid_t,
+        screenFrameCG: CGRect?
+    ) -> DockHitTestResult {
+        // Hit-test the Dock process directly instead of the system-wide AX element.
+        // That guarantees clicks near screen edges never send AX IPC to launching
+        // or hung third-party apps, and returns in microseconds when not over Dock.
+        let dockElement = AXUIElementCreateApplication(dockProcessIdentifier)
+        AXUIElementSetMessagingTimeout(dockElement, messagingTimeoutSeconds)
         var hitElement: AXUIElement?
-        guard
-            AXUIElementCopyElementAtPosition(
-                systemWideElement,
-                Float(point.x),
-                Float(point.y),
-                &hitElement
-            ) == .success,
-            let hitElement
-        else {
-            return nil
+        let error = AXUIElementCopyElementAtPosition(
+            dockElement,
+            Float(point.x),
+            Float(point.y),
+            &hitElement
+        )
+        if error == .invalidUIElement || error == .cannotComplete {
+            return .staleDockProcess
+        }
+        guard error == .success, let hitElement else {
+            return .none
         }
 
         var candidate: AXUIElement? = hitElement
         for _ in 0..<6 {
             guard let element = candidate else { break }
-            let subrole = copyAttribute(
-                element,
-                attribute: kAXSubroleAttribute as CFString,
-                as: String.self
-            )
-            if
-                subrole == applicationDockItemSubrole,
-                let bundleURL = copyAttribute(
-                    element,
-                    attribute: kAXURLAttribute as CFString,
-                    as: URL.self
-                )
-            {
-                return DockApplicationTarget(bundleURL: bundleURL.standardizedFileURL)
+            AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+            switch inspectDockElement(element, screenFrameCG: screenFrameCG) {
+            case let .found(target):
+                return .target(target, DockAXElementBox(element: element))
+            case .insideMenu:
+                return .none
+            case .continueWalking:
+                break
             }
 
             candidate = copyAttribute(
@@ -229,7 +611,168 @@ private enum DockAccessibilityResolver {
                 as: AXUIElement.self
             )
         }
-        return nil
+        return .none
+    }
+
+    static func dockMenuPresence(
+        dockProcessIdentifier: pid_t,
+        ownerElement: AXUIElement?
+    ) -> DockMenuPresence {
+        // Fast path: Dock context menus sit directly under the right-clicked
+        // AXDockItem (level 3: Dock -> AXList -> AXDockItem -> AXMenu).
+        // If the cached owner element became stale/invalid, fall through to the
+        // full Dock-tree check instead of locking menu state as .unknown forever.
+        if let ownerElement {
+            if elementHasMenuChild(ownerElement) == .open {
+                return .open
+            }
+        }
+
+        let dockElement = AXUIElementCreateApplication(dockProcessIdentifier)
+        AXUIElementSetMessagingTimeout(dockElement, messagingTimeoutSeconds)
+        var rawLists: CFTypeRef?
+        let listError = AXUIElementCopyAttributeValue(
+            dockElement,
+            kAXChildrenAttribute as CFString,
+            &rawLists
+        )
+        guard listError == .success else {
+            return .unknown
+        }
+        let lists = (rawLists as? [AXUIElement]) ?? []
+
+        var sawIPCError = false
+        for list in lists {
+            AXUIElementSetMessagingTimeout(list, messagingTimeoutSeconds)
+            if copyAttribute(list, attribute: kAXRoleAttribute as CFString, as: String.self)
+                == (kAXMenuRole as String)
+            {
+                return .open
+            }
+            var rawItems: CFTypeRef?
+            let itemsError = AXUIElementCopyAttributeValue(
+                list,
+                kAXChildrenAttribute as CFString,
+                &rawItems
+            )
+            guard itemsError == .success else {
+                sawIPCError = true
+                continue
+            }
+            for item in (rawItems as? [AXUIElement]) ?? [] {
+                switch elementHasMenuChild(item) {
+                case .open:
+                    return .open
+                case .unknown:
+                    sawIPCError = true
+                case .closed:
+                    break
+                }
+            }
+        }
+        return sawIPCError ? .unknown : .closed
+    }
+
+    private static func elementHasMenuChild(_ element: AXUIElement) -> DockMenuPresence {
+        AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+        if copyAttribute(element, attribute: kAXRoleAttribute as CFString, as: String.self)
+            == (kAXMenuRole as String)
+        {
+            return .open
+        }
+        var rawChildren: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(
+            element,
+            kAXChildrenAttribute as CFString,
+            &rawChildren
+        )
+        if error == .attributeUnsupported || error == .noValue {
+            return .closed
+        }
+        guard error == .success else {
+            return .unknown
+        }
+        for child in (rawChildren as? [AXUIElement]) ?? [] {
+            AXUIElementSetMessagingTimeout(child, messagingTimeoutSeconds)
+            if copyAttribute(child, attribute: kAXRoleAttribute as CFString, as: String.self)
+                == (kAXMenuRole as String)
+            {
+                return .open
+            }
+        }
+        return .closed
+    }
+
+    private enum ElementInspection {
+        case found(DockApplicationTarget)
+        case insideMenu
+        case continueWalking
+    }
+
+    private static func inspectDockElement(
+        _ element: AXUIElement,
+        screenFrameCG: CGRect?
+    ) -> ElementInspection {
+        var rawValues: CFArray?
+        guard
+            AXUIElementCopyMultipleAttributeValues(
+                element,
+                batchedItemAttributes as CFArray,
+                AXCopyMultipleAttributeOptions(rawValue: 0),
+                &rawValues
+            ) == .success,
+            let values = rawValues as? [AnyObject],
+            values.count == 5
+        else {
+            return .continueWalking
+        }
+
+        if let role = values[0] as? String,
+           role == (kAXMenuRole as String)
+               || role == (kAXMenuItemRole as String)
+               || role == (kAXMenuBarRole as String)
+        {
+            // Native Dock context menu items sit under the Dock item in the AX tree.
+            // Stop walking so clicking a menu item never resolves to the app icon behind it.
+            return .insideMenu
+        }
+
+        guard
+            (values[1] as? String) == applicationDockItemSubrole,
+            let bundleURL = values[2] as? URL
+        else {
+            return .continueWalking
+        }
+
+        var iconFrame: CGRect?
+        if
+            CFGetTypeID(values[3]) == AXValueGetTypeID(),
+            CFGetTypeID(values[4]) == AXValueGetTypeID()
+        {
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            if
+                AXValueGetValue(values[3] as! AXValue, .cgPoint, &origin),
+                AXValueGetValue(values[4] as! AXValue, .cgSize, &size),
+                size.width > 0,
+                size.height > 0
+            {
+                iconFrame = CGRect(origin: origin, size: size)
+            }
+        }
+
+        // Ignore icons whose frame sits completely offscreen (e.g., auto-hidden
+        // or full-screen hidden Dock).
+        if let screenFrameCG, let iconFrame, !screenFrameCG.intersects(iconFrame) {
+            return .insideMenu
+        }
+
+        return .found(
+            DockApplicationTarget(
+                bundleURL: bundleURL.standardizedFileURL,
+                iconFrame: iconFrame
+            )
+        )
     }
 
     private static func copyAttribute<T>(
@@ -266,35 +809,91 @@ public final class DockInteractionMonitor {
 
     private var monitorThread: Thread?
     private var mouseMovedMonitor: Any?
+    private var keyDownMonitor: Any?
     private var screenChangeObserver: NSObjectProtocol?
+    private var runningApplicationsObservation: NSKeyValueObservation?
     private var hoverResolutionTask: Task<Void, Never>?
+    private var hoverThrottleTask: Task<Void, Never>?
+    private var menuProbeTask: Task<Void, Never>?
+    private var lastMenuProbeTime: ContinuousClock.Instant?
+    private var hoverProbeInFlight = false
+    private var activeHoverProbeID: UInt64 = 0
+    private var pendingHoverCGPoint: CGPoint?
+    private var lastHoverProbeTime: ContinuousClock.Instant?
+    private var hoverGeneration: UInt64 = 0
     private var lastEmittedHoverTarget: DockApplicationTarget?
     private var isPreviewVisible = false
+    private var cachedAppKitScreenGeometries: [DockScreenGeometry] = []
+    private var cachedCGScreenGeometries: [DockScreenGeometry] = []
+    private var cachedPrimaryScreenHeight: CGFloat?
+    private var cachedConfiguredDockEdge: DockEdge?
 
     public init() {}
 
     public func setPreviewVisible(_ visible: Bool) {
         isPreviewVisible = visible
+        if !visible {
+            sharedDockTapState.updatePreviewPanelFrameCG(nil)
+        }
+    }
+
+    public func setPreviewPanelFrame(_ appKitFrame: CGRect?) {
+        guard let appKitFrame, let primaryHeight = cachedPrimaryScreenHeight else {
+            sharedDockTapState.updatePreviewPanelFrameCG(nil)
+            return
+        }
+        sharedDockTapState.updatePreviewPanelFrameCG(
+            Self.toCoreGraphicsRect(appKitFrame, primaryScreenHeight: primaryHeight)
+        )
     }
 
     public func start() throws {
         guard !sharedDockTapState.isRunning else { return }
 
-        refreshScreenFrames()
+        refreshDockProcessIdentifier()
+        refreshScreenConfiguration()
+        sharedDockTapState.setStaleDockHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshDockProcessIdentifier()
+            }
+        }
+        sharedDockTapState.setMenuInteractionHandler { [weak self] generation in
+            Task { @MainActor [weak self] in
+                self?.scheduleAsyncMenuProbe(
+                    expectedGeneration: generation,
+                    delayNanoseconds: 120_000_000,
+                    bypassOpenGracePeriod: true
+                )
+            }
+        }
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshScreenFrames()
+                self?.refreshScreenConfiguration()
+            }
+        }
+        // NSWorkspace does not post didLaunch/didTerminate notifications for
+        // LSUIElement processes like Dock; observe runningApplications via KVO
+        // so Dock restarts refresh the cached PID automatically.
+        runningApplicationsObservation = NSWorkspace.shared.observe(
+            \.runningApplications,
+            options: [.new]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshDockProcessIdentifier()
             }
         }
 
+        // Only tap mouse events here; keyboard events must not pass through the
+        // Dock click tap. Escape/Return dismissal for native Dock menus uses a passive monitor.
         let eventMask =
             (1 << CGEventType.leftMouseDown.rawValue)
+            | (1 << CGEventType.leftMouseDragged.rawValue)
+            | (1 << CGEventType.leftMouseUp.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
-            | (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.tapDisabledByTimeout.rawValue)
             | (1 << CGEventType.tapDisabledByUserInput.rawValue)
 
@@ -306,10 +905,7 @@ public final class DockInteractionMonitor {
             callback: dockEventCallback,
             userInfo: nil
         ) else {
-            if let screenChangeObserver {
-                NotificationCenter.default.removeObserver(screenChangeObserver)
-                self.screenChangeObserver = nil
-            }
+            removeObservers()
             throw MonitorError.eventTapCreationFailed
         }
 
@@ -343,19 +939,27 @@ public final class DockInteractionMonitor {
                 self?.pointerDidMove()
             }
         }
+
+        keyDownMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: .keyDown
+        ) { event in
+            sharedDockTapState.clearContextMenuIfKeyMatches(Int64(event.keyCode))
+        }
     }
 
     public func stop() {
-        hoverResolutionTask?.cancel()
-        hoverResolutionTask = nil
+        cancelHoverProbing()
         if let mouseMovedMonitor {
             NSEvent.removeMonitor(mouseMovedMonitor)
         }
         mouseMovedMonitor = nil
-        if let screenChangeObserver {
-            NotificationCenter.default.removeObserver(screenChangeObserver)
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
         }
-        screenChangeObserver = nil
+        keyDownMonitor = nil
+        removeObservers()
+        sharedDockTapState.setStaleDockHandler(nil)
+        sharedDockTapState.setMenuInteractionHandler(nil)
 
         let (tap, runLoop) = sharedDockTapState.stopAndClear()
         if let tap {
@@ -369,58 +973,252 @@ public final class DockInteractionMonitor {
         emitHoverIfChanged(nil)
     }
 
-    private func pointerDidMove() {
+    private func cancelHoverProbing() {
+        hoverGeneration &+= 1
         hoverResolutionTask?.cancel()
         hoverResolutionTask = nil
+        hoverThrottleTask?.cancel()
+        hoverThrottleTask = nil
+        menuProbeTask?.cancel()
+        menuProbeTask = nil
+        hoverProbeInFlight = false
+        pendingHoverCGPoint = nil
+    }
 
-        if sharedDockTapState.isContextMenuActive {
+    private func removeObservers() {
+        if let screenChangeObserver {
+            NotificationCenter.default.removeObserver(screenChangeObserver)
+        }
+        screenChangeObserver = nil
+        runningApplicationsObservation?.invalidate()
+        runningApplicationsObservation = nil
+    }
+
+    private func pointerDidMove() {
+        let menuSnapshot = sharedDockTapState.contextMenuSnapshot()
+        if menuSnapshot.active {
+            // Reconcile if the native Dock context menu closed via an interaction
+            // that didn't emit leftMouseDown or Escape (e.g., press-drag-release).
+            let throttlePassed = lastMenuProbeTime.map {
+                ContinuousClock.now - $0 >= .milliseconds(80)
+            } ?? true
+            if menuProbeTask == nil, throttlePassed {
+                lastMenuProbeTime = ContinuousClock.now
+                scheduleAsyncMenuProbe(
+                    expectedGeneration: menuSnapshot.generation,
+                    delayNanoseconds: 0,
+                    bypassOpenGracePeriod: false
+                )
+            }
             emitHoverIfChanged(nil)
             return
         }
 
+        if cachedAppKitScreenGeometries.isEmpty {
+            refreshScreenConfiguration()
+        }
         let pointerLocation = NSEvent.mouseLocation
-        let screenFrames = NSScreen.screens.map(\.frame)
-        guard DockEdgeFilter.isNearPossibleDockEdge(
+        guard DockEdgeFilter.isNearDock(
             point: pointerLocation,
-            screenFrames: screenFrames,
-            origin: .bottomLeft
+            screenGeometries: cachedAppKitScreenGeometries,
+            origin: .bottomLeft,
+            fallbackEdge: cachedConfiguredDockEdge
         ) else {
+            cancelHoverProbing()
             emitHoverIfChanged(nil)
             return
         }
+
+        if sharedDockTapState.cachedDockProcessIdentifier == nil {
+            refreshDockProcessIdentifier()
+        }
+        guard sharedDockTapState.cachedDockProcessIdentifier != nil else {
+            cancelHoverProbing()
+            emitHoverIfChanged(nil)
+            return
+        }
+
+        let cgPoint: CGPoint
+        if let primaryHeight = cachedPrimaryScreenHeight {
+            cgPoint = CGPoint(x: pointerLocation.x, y: primaryHeight - pointerLocation.y)
+        } else if let eventLocation = CGEvent(source: nil)?.location {
+            cgPoint = eventLocation
+        } else {
+            return
+        }
+
+        // Use a leading-edge 60Hz throttle instead of a trailing-edge debounce so
+        // gliding across Dock icons resolves continuously without waiting for the
+        // pointer to come to a dead stop.
+        pendingHoverCGPoint = cgPoint
+        scheduleNextHoverProbeIfNeeded()
+    }
+
+    private func scheduleAsyncMenuProbe(
+        expectedGeneration: UInt64,
+        delayNanoseconds: UInt64,
+        bypassOpenGracePeriod: Bool
+    ) {
+        guard let dockPID = sharedDockTapState.cachedDockProcessIdentifier else { return }
+        if bypassOpenGracePeriod {
+            menuProbeTask?.cancel()
+            menuProbeTask = nil
+        } else if menuProbeTask != nil {
+            return
+        }
+
+        menuProbeTask = Task { @MainActor [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = sharedDockTapState.contextMenuSnapshot()
+            guard snapshot.active, snapshot.generation == expectedGeneration else {
+                self.menuProbeTask = nil
+                return
+            }
+
+            let owner = snapshot.owner
+            let presence = await Task.detached(priority: .utility) {
+                DockAccessibilityResolver.dockMenuPresence(
+                    dockProcessIdentifier: dockPID,
+                    ownerElement: owner?.element
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.menuProbeTask = nil
+            let latest = sharedDockTapState.contextMenuSnapshot()
+            guard latest.active, latest.generation == expectedGeneration else { return }
+
+            switch presence {
+            case .open:
+                sharedDockTapState.markContextMenuSeenOpen(generation: expectedGeneration)
+            case .unknown:
+                break
+            case .closed:
+                // Right-click marks contextMenuActive before the Dock finishes
+                // showing its menu. On pointer movement, ignore .closed until the
+                // menu has been observed open once or a 900ms grace period elapses.
+                let graceElapsed = latest.openedAt.map {
+                    ContinuousClock.now - $0 >= .milliseconds(900)
+                } ?? true
+                if bypassOpenGracePeriod || latest.seenOpen || graceElapsed {
+                    if sharedDockTapState.clearContextMenuIfMatching(generation: expectedGeneration) {
+                        self.pointerDidMove()
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleNextHoverProbeIfNeeded() {
+        guard !hoverProbeInFlight, pendingHoverCGPoint != nil else { return }
+
+        let throttleInterval = Duration.seconds(DockPreviewTiming.hoverDetectionDebounce)
+        if
+            let lastTime = lastHoverProbeTime,
+            ContinuousClock.now - lastTime < throttleInterval
+        {
+            guard hoverThrottleTask == nil else { return }
+            let remaining = throttleInterval - (ContinuousClock.now - lastTime)
+            let expectedGeneration = hoverGeneration
+            hoverThrottleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: remaining)
+                guard
+                    !Task.isCancelled,
+                    let self,
+                    self.hoverGeneration == expectedGeneration
+                else {
+                    return
+                }
+                self.hoverThrottleTask = nil
+                self.scheduleNextHoverProbeIfNeeded()
+            }
+            return
+        }
+
+        guard
+            let cgPoint = pendingHoverCGPoint,
+            let dockPID = sharedDockTapState.cachedDockProcessIdentifier
+        else {
+            return
+        }
+        pendingHoverCGPoint = nil
+        hoverThrottleTask?.cancel()
+        hoverThrottleTask = nil
+        hoverProbeInFlight = true
+        activeHoverProbeID &+= 1
+        let probeID = activeHoverProbeID
+        lastHoverProbeTime = ContinuousClock.now
+        let expectedGeneration = hoverGeneration
+        let primaryHeight = cachedPrimaryScreenHeight
+        let cgGeometries = cachedCGScreenGeometries
+        let fallbackEdge = cachedConfiguredDockEdge
+        let hitPoint = DockEdgeFilter.inwardClampedPoint(
+            cgPoint,
+            screenGeometries: cgGeometries,
+            origin: .topLeft,
+            fallbackEdge: fallbackEdge
+        )
+        let screenFrameCG = cgGeometries.first(where: { $0.frame.contains(cgPoint) })?.frame
 
         hoverResolutionTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(
-                    DockPreviewTiming.hoverDetectionDebounce * 1_000_000_000
+            let hitResult = await Task.detached(priority: .userInitiated) {
+                DockAccessibilityResolver.applicationTarget(
+                    at: hitPoint,
+                    dockProcessIdentifier: dockPID,
+                    screenFrameCG: screenFrameCG
                 )
-            )
-            guard !Task.isCancelled, let self else { return }
-            let cgLocation = CGEvent(source: nil)?.location
-            let target: DockApplicationTarget?
-            if let cgLocation {
-                target = await Task.detached(priority: .userInitiated) {
-                    DockAccessibilityResolver.applicationTarget(at: cgLocation)
-                }.value
-            } else {
-                target = nil
+            }.value
+
+            guard let self else { return }
+            // Only the probe that still owns the in-flight slot may release it,
+            // preventing cancelled probes from clobbering newer hover probes.
+            guard
+                !Task.isCancelled,
+                self.hoverGeneration == expectedGeneration,
+                self.activeHoverProbeID == probeID
+            else {
+                return
             }
-            guard !Task.isCancelled else { return }
-            self.emitHoverIfChanged(target)
+
+            self.hoverProbeInFlight = false
             self.hoverResolutionTask = nil
+
+            switch hitResult {
+            case .staleDockProcess:
+                self.refreshDockProcessIdentifier()
+                self.emitHoverIfChanged(nil)
+            case .none:
+                self.emitHoverIfChanged(nil)
+            case let .target(resolved, _):
+                let targetWithAppKitFrame: DockApplicationTarget
+                if let cgFrame = resolved.iconFrame, let primaryHeight {
+                    targetWithAppKitFrame = DockApplicationTarget(
+                        bundleURL: resolved.bundleURL,
+                        iconFrame: Self.toAppKitRect(cgFrame, primaryScreenHeight: primaryHeight)
+                    )
+                } else {
+                    targetWithAppKitFrame = resolved
+                }
+                self.emitHoverIfChanged(targetWithAppKitFrame)
+            }
+
+            if self.pendingHoverCGPoint != nil {
+                self.scheduleNextHoverProbeIfNeeded()
+            }
         }
     }
 
     public func suppressHoverForContextMenu() {
-        hoverResolutionTask?.cancel()
-        hoverResolutionTask = nil
-        sharedDockTapState.setContextMenuActive(true)
+        cancelHoverProbing()
+        sharedDockTapState.ensureContextMenuActive()
         emitHoverIfChanged(nil)
     }
 
     public func resetHoverState() {
-        hoverResolutionTask?.cancel()
-        hoverResolutionTask = nil
+        cancelHoverProbing()
         lastEmittedHoverTarget = nil
     }
 
@@ -435,18 +1233,85 @@ public final class DockInteractionMonitor {
         handler?(.hover(target))
     }
 
-    private func refreshScreenFrames() {
-        var displayCount: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
-            sharedDockTapState.updateScreenFrames([])
-            return
+    private func refreshDockProcessIdentifier() {
+        let dockPID = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.dock")
+            .first { !$0.isTerminated }?
+            .processIdentifier
+        sharedDockTapState.updateDockProcessIdentifier(dockPID)
+    }
+
+    private func refreshScreenConfiguration() {
+        let screens = NSScreen.screens
+        let appKitGeometries = screens.map {
+            DockScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame)
         }
-        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
-        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
-            sharedDockTapState.updateScreenFrames([])
-            return
+        cachedAppKitScreenGeometries = appKitGeometries
+
+        let configuredEdge = Self.configuredDockEdge()
+        cachedConfiguredDockEdge = configuredEdge
+
+        let primaryHeight = (screens.first(where: { $0.frame.origin == .zero }) ?? screens.first)?
+            .frame.maxY
+        cachedPrimaryScreenHeight = primaryHeight
+        let cgGeometries: [DockScreenGeometry]
+        if let primaryHeight {
+            cgGeometries = appKitGeometries.map { geometry in
+                DockScreenGeometry(
+                    frame: Self.toCoreGraphicsRect(
+                        geometry.frame,
+                        primaryScreenHeight: primaryHeight
+                    ),
+                    visibleFrame: Self.toCoreGraphicsRect(
+                        geometry.visibleFrame,
+                        primaryScreenHeight: primaryHeight
+                    )
+                )
+            }
+        } else {
+            cgGeometries = []
         }
-        let frames = displays.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
-        sharedDockTapState.updateScreenFrames(frames)
+        cachedCGScreenGeometries = cgGeometries
+
+        sharedDockTapState.updateDisplayConfiguration(
+            cgGeometries: cgGeometries,
+            primaryScreenHeight: primaryHeight,
+            configuredDockEdge: configuredEdge
+        )
+    }
+
+    private static func configuredDockEdge() -> DockEdge? {
+        guard
+            let orientation = UserDefaults(suiteName: "com.apple.dock")?
+                .string(forKey: "orientation")?
+                .lowercased()
+        else {
+            return nil
+        }
+        return DockEdge(rawValue: orientation)
+    }
+
+    private static func toCoreGraphicsRect(
+        _ rect: CGRect,
+        primaryScreenHeight: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: rect.origin.x,
+            y: primaryScreenHeight - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    private static func toAppKitRect(
+        _ rect: CGRect,
+        primaryScreenHeight: CGFloat
+    ) -> CGRect {
+        CGRect(
+            x: rect.origin.x,
+            y: primaryScreenHeight - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
     }
 }

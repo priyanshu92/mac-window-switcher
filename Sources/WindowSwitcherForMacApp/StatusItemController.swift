@@ -15,15 +15,17 @@ protocol StatusItemControllerDelegate: AnyObject {
 }
 
 @MainActor
-final class StatusItemController: NSObject {
+final class StatusItemController: NSObject, NSMenuDelegate {
     private let settingsStore: SwitcherSettingsStore
     private let permissionsService: PermissionsService
     private weak var delegate: StatusItemControllerDelegate?
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let menu = NSMenu()
 
     init(
         settingsStore: SwitcherSettingsStore,
         permissionsService: PermissionsService,
+        initialPermissions: PermissionSnapshot? = nil,
         delegate: StatusItemControllerDelegate
     ) {
         self.settingsStore = settingsStore
@@ -38,12 +40,28 @@ final class StatusItemController: NSObject {
         image?.isTemplate = true
         statusItem.button?.image = image
         statusItem.button?.toolTip = "Window Switcher"
-        refresh()
+
+        // Populate menu items lazily in menuNeedsUpdate(_:) so querying
+        // SMAppService.mainApp.status (~75ms) never blocks app startup.
+        menu.autoenablesItems = false
+        menu.delegate = self
+        statusItem.menu = menu
     }
 
-    func refresh() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        rebuildMenu(permissions: permissionsService.snapshot())
+    }
+
+    func refresh(permissions: PermissionSnapshot? = nil) {
+        // Keep refresh cheap when menu is closed; rebuild only if currently open.
+        if menu.items.isEmpty {
+            return
+        }
+        rebuildMenu(permissions: permissions ?? permissionsService.snapshot())
+    }
+
+    private func rebuildMenu(permissions: PermissionSnapshot) {
+        menu.removeAllItems()
 
         let showItem = NSMenuItem(
             title: "Show Window Switcher",
@@ -76,7 +94,7 @@ final class StatusItemController: NSObject {
         preferencesItem.image = menuIcon("gearshape")
         menu.addItem(preferencesItem)
 
-        addPermissionItems(to: menu)
+        addPermissionItems(to: menu, permissions: permissions)
         menu.addItem(.separator())
 
         if LaunchAtStartupAvailability.isAvailable(bundleURL: Bundle.main.bundleURL) {
@@ -100,12 +118,9 @@ final class StatusItemController: NSObject {
         quitItem.target = self
         quitItem.image = menuIcon("xmark.circle")
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
-    private func addPermissionItems(to menu: NSMenu) {
-        let permissions = permissionsService.snapshot()
+    private func addPermissionItems(to menu: NSMenu, permissions: PermissionSnapshot) {
         var items: [NSMenuItem] = []
 
         if permissions.accessibility != .granted {

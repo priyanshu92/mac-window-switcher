@@ -103,6 +103,86 @@ final class OptimizationTests: XCTestCase {
         )
     }
 
+    func testDockEdgeFilterUsesVisibleFrameInsetToRejectNonDockEdges() {
+        // Bottom Dock (74pt tall) on a 1728x1117 display in CoreGraphics top-left coords:
+        // menu bar occupies y=0..33, visibleFrame is y=33..1043, Dock is y=1043..1117.
+        let cgGeometries = [
+            DockScreenGeometry(
+                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+                visibleFrame: CGRect(x: 0, y: 33, width: 1728, height: 1010)
+            ),
+        ]
+
+        let detected = DockEdgeFilter.detectedDockEdge(
+            screenGeometries: cgGeometries,
+            origin: .topLeft
+        )
+        XCTAssertEqual(detected?.edge, .bottom)
+        XCTAssertEqual(detected?.inset ?? 0, 74, accuracy: 0.1)
+
+        // Click on the bottom Dock strip passes.
+        XCTAssertTrue(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 800, y: 1075),
+                screenGeometries: cgGeometries,
+                origin: .topLeft
+            )
+        )
+        // Left-edge and right-edge clicks must be rejected when Dock is on the bottom.
+        XCTAssertFalse(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 20, y: 500),
+                screenGeometries: cgGeometries,
+                origin: .topLeft
+            )
+        )
+        XCTAssertFalse(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 1710, y: 500),
+                screenGeometries: cgGeometries,
+                origin: .topLeft
+            )
+        )
+        // Click well above the Dock inset + max magnification margin must be rejected.
+        XCTAssertFalse(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 800, y: 900),
+                screenGeometries: cgGeometries,
+                origin: .topLeft
+            )
+        )
+
+        // Auto-hidden Dock (no inset) with configured fallback edge only matches that edge.
+        let autoHideGeometries = [
+            DockScreenGeometry(
+                frame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+                visibleFrame: CGRect(x: 0, y: 33, width: 1728, height: 1084)
+            ),
+        ]
+        XCTAssertNil(
+            DockEdgeFilter.detectedDockEdge(
+                screenGeometries: autoHideGeometries,
+                origin: .topLeft
+            )
+        )
+        XCTAssertTrue(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 20, y: 500),
+                screenGeometries: autoHideGeometries,
+                origin: .topLeft,
+                fallbackEdge: .left
+            )
+        )
+        XCTAssertFalse(
+            DockEdgeFilter.isNearDock(
+                point: CGPoint(x: 800, y: 1100),
+                screenGeometries: autoHideGeometries,
+                origin: .topLeft,
+                fallbackEdge: .left
+            )
+        )
+    }
+
     func testEscapeClearsActiveDockContextMenuOnly() {
         XCTAssertTrue(
             DockPointerInteraction.shouldClearContextMenu(

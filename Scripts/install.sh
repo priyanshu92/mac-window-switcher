@@ -43,9 +43,9 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleVersion</key>
-    <string>1.0.22</string>
+    <string>1.0.23</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.22</string>
+    <string>1.0.23</string>
     <key>CFBundleExecutable</key>
     <string>WindowSwitcherForMacApp</string>
     <key>CFBundlePackageType</key>
@@ -66,7 +66,7 @@ PLIST
 # Accessibility, Input Monitoring, and Screen Recording grants across rebuilds.
 SIGN_IDENTITY="${WINDOW_SWITCHER_SIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
-    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Window Switcher[^"]*\|Apple Development:[^"]*\)".*/\1/p' | head -n 1 || true)"
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -nE 's/.*"(Window Switcher[^"]*|Apple Development:[^"]*)".*/\1/p' | head -n 1 || true)"
 fi
 
 if [ -n "$SIGN_IDENTITY" ]; then

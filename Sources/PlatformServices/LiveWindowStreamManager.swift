@@ -1,4 +1,5 @@
 import AppCore
+import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -27,25 +28,66 @@ private struct CapturedLiveFrame: @unchecked Sendable {
     let surface: IOSurfaceRef
 }
 
+private struct CapturedCGImageBox: @unchecked Sendable {
+    let image: CGImage
+}
+
 private struct WeakSurfaceSink {
     weak var value: (any LiveWindowSurfaceSink)?
 }
 
+public struct LiveStreamSyncPlan: Equatable, Sendable {
+    public let identifiersToStop: Set<CGWindowID>
+    public let requestsToStart: [LiveStreamRequest]
+
+    public init(
+        identifiersToStop: Set<CGWindowID>,
+        requestsToStart: [LiveStreamRequest]
+    ) {
+        self.identifiersToStop = identifiersToStop
+        self.requestsToStart = requestsToStart
+    }
+
+    public static func plan(
+        requests: [LiveStreamRequest],
+        trackedIdentifiers: Set<CGWindowID>,
+        cooledDownIdentifiers: Set<CGWindowID>,
+        maximumConcurrentStreams: Int
+    ) -> LiveStreamSyncPlan {
+        let boundedRequests = Array(requests.prefix(maximumConcurrentStreams))
+        let desiredIdentifiers = Set(boundedRequests.map(\.windowIdentifier))
+        let identifiersToStop = trackedIdentifiers.subtracting(desiredIdentifiers)
+        // Never treat already-starting or running sessions as missing, and skip
+        // windows currently in failure cooldown.
+        let requestsToStart = boundedRequests.filter {
+            !trackedIdentifiers.contains($0.windowIdentifier)
+                && !cooledDownIdentifiers.contains($0.windowIdentifier)
+        }
+        return LiveStreamSyncPlan(
+            identifiersToStop: identifiersToStop,
+            requestsToStart: requestsToStart
+        )
+    }
+}
+
 private final class LiveStreamOutputAdapter: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let windowIdentifier: CGWindowID
+    private let sessionID: UUID
     private let lock = NSLock()
     private var pendingFrame: CapturedLiveFrame?
     private var deliveryScheduled = false
     private var isStopped = false
-    private let onFrame: @MainActor @Sendable (CGWindowID, CapturedLiveFrame) -> Void
-    private let onStop: @MainActor @Sendable (CGWindowID) -> Void
+    private let onFrame: @MainActor @Sendable (CGWindowID, UUID, CapturedLiveFrame) -> Void
+    private let onStop: @MainActor @Sendable (CGWindowID, UUID) -> Void
 
     init(
         windowIdentifier: CGWindowID,
-        onFrame: @escaping @MainActor @Sendable (CGWindowID, CapturedLiveFrame) -> Void,
-        onStop: @escaping @MainActor @Sendable (CGWindowID) -> Void
+        sessionID: UUID,
+        onFrame: @escaping @MainActor @Sendable (CGWindowID, UUID, CapturedLiveFrame) -> Void,
+        onStop: @escaping @MainActor @Sendable (CGWindowID, UUID) -> Void
     ) {
         self.windowIdentifier = windowIdentifier
+        self.sessionID = sessionID
         self.onFrame = onFrame
         self.onStop = onStop
         super.init()
@@ -101,6 +143,7 @@ private final class LiveStreamOutputAdapter: NSObject, SCStreamOutput, SCStreamD
 
         if shouldSchedule {
             let windowIdentifier = self.windowIdentifier
+            let sessionID = self.sessionID
             let onFrame = self.onFrame
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -118,7 +161,7 @@ private final class LiveStreamOutputAdapter: NSObject, SCStreamOutput, SCStreamD
 
                 if let nextFrame {
                     MainActor.assumeIsolated {
-                        onFrame(windowIdentifier, nextFrame)
+                        onFrame(windowIdentifier, sessionID, nextFrame)
                     }
                 }
             }
@@ -128,10 +171,11 @@ private final class LiveStreamOutputAdapter: NSObject, SCStreamOutput, SCStreamD
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         markStopped()
         let windowIdentifier = self.windowIdentifier
+        let sessionID = self.sessionID
         let onStop = self.onStop
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                onStop(windowIdentifier)
+                onStop(windowIdentifier, sessionID)
             }
         }
     }
@@ -139,6 +183,10 @@ private final class LiveStreamOutputAdapter: NSObject, SCStreamOutput, SCStreamD
 
 private struct SCStreamBox: @unchecked Sendable {
     let stream: SCStream
+}
+
+private struct SCWindowMapBox: @unchecked Sendable {
+    let windows: [CGWindowID: SCWindow]
 }
 
 private final class ActiveWindowStream {
@@ -161,15 +209,48 @@ private final class ActiveWindowStream {
     }
 }
 
+private final class ManagedStreamSession {
+    let sessionID: UUID
+    var startTask: Task<Void, Never>?
+    var activeStream: ActiveWindowStream?
+    var pendingOutput: LiveStreamOutputAdapter?
+
+    init(sessionID: UUID) {
+        self.sessionID = sessionID
+    }
+
+    func cancelAndStop() {
+        startTask?.cancel()
+        startTask = nil
+        pendingOutput?.markStopped()
+        pendingOutput = nil
+        activeStream?.stop()
+        activeStream = nil
+    }
+}
+
 @MainActor
 public final class LiveWindowStreamManager {
     private static let maximumConcurrentStreams = 8
+    private static let shareableContentCacheTTL: Duration = .seconds(3)
+    private static let failureCooldown: Duration = .seconds(2)
+    private static let minimumLiveStreamPixelHeight: CGFloat = 320
+
+    public var onSnapshotCaptured: (@MainActor (CGWindowID, NSImage, UInt64) -> Void)?
+
+    public var streamingWindowIdentifiers: Set<CGWindowID> {
+        liveFrameWindowIdentifiers
+    }
 
     private var sinks: [CGWindowID: WeakSurfaceSink] = [:]
-    private var activeStreams: [CGWindowID: ActiveWindowStream] = [:]
+    private var sessions: [CGWindowID: ManagedStreamSession] = [:]
     private var latestFrames: [CGWindowID: CapturedLiveFrame] = [:]
-    private var syncTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    private var liveFrameWindowIdentifiers: Set<CGWindowID> = []
+    private var capturedInitialSnapshots: Set<CGWindowID> = []
+    private var failedUntil: [CGWindowID: ContinuousClock.Instant] = [:]
+    private var cachedWindowsByIdentifier: [CGWindowID: SCWindow] = [:]
+    private var cachedShareableContentTimestamp: ContinuousClock.Instant?
+    private var shareableContentFetchTask: Task<SCWindowMapBox?, Never>?
 
     public init() {}
 
@@ -198,43 +279,42 @@ public final class LiveWindowStreamManager {
             return
         }
 
-        let boundedRequests = Array(requests.prefix(Self.maximumConcurrentStreams))
-        let desiredIdentifiers = Set(boundedRequests.map(\.windowIdentifier))
+        let now = ContinuousClock.now
+        failedUntil = failedUntil.filter { $0.value > now }
 
-        // Stop streams for windows that are no longer displayed while keeping
-        // unchanged streams uninterrupted so playing video never stutters.
-        for windowIdentifier in Array(activeStreams.keys)
-            where !desiredIdentifiers.contains(windowIdentifier)
-        {
+        let plan = LiveStreamSyncPlan.plan(
+            requests: requests,
+            trackedIdentifiers: Set(sessions.keys),
+            cooledDownIdentifiers: Set(failedUntil.keys),
+            maximumConcurrentStreams: Self.maximumConcurrentStreams
+        )
+
+        // Stop only streams whose windows are no longer displayed; keep both
+        // starting and running streams for desired windows uninterrupted so
+        // 500ms structural refreshes never starve slow SCStream startup.
+        for windowIdentifier in plan.identifiersToStop {
             stopStream(for: windowIdentifier)
         }
 
-        let missingRequests = boundedRequests.filter {
-            activeStreams[$0.windowIdentifier] == nil
-        }
-        guard !missingRequests.isEmpty else { return }
-
-        generation &+= 1
-        let expectedGeneration = generation
-        syncTask?.cancel()
-        syncTask = Task { @MainActor [weak self] in
-            await self?.startMissingStreams(
-                missingRequests,
-                expectedGeneration: expectedGeneration
-            )
+        for request in plan.requestsToStart {
+            startStream(for: request)
         }
     }
 
     public func stopAll() {
-        generation &+= 1
-        syncTask?.cancel()
-        syncTask = nil
+        shareableContentFetchTask?.cancel()
+        shareableContentFetchTask = nil
 
-        for (_, session) in activeStreams {
-            session.stop()
+        for (windowIdentifier, frame) in latestFrames {
+            exportSnapshotAsync(frame: frame, for: windowIdentifier)
         }
-        activeStreams.removeAll()
+        for (_, session) in sessions {
+            session.cancelAndStop()
+        }
+        sessions.removeAll()
         latestFrames.removeAll()
+        liveFrameWindowIdentifiers.removeAll()
+        capturedInitialSnapshots.removeAll()
 
         for (identifier, weakSink) in sinks {
             if let sink = weakSink.value {
@@ -245,37 +325,32 @@ public final class LiveWindowStreamManager {
         }
     }
 
-    private func startMissingStreams(
-        _ requests: [LiveStreamRequest],
-        expectedGeneration: UInt64
-    ) async {
-        guard let shareableContent = try? await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: false
-        ) else {
-            return
-        }
+    private func startStream(for request: LiveStreamRequest) {
+        let windowID = request.windowIdentifier
+        let sessionID = UUID()
+        let session = ManagedStreamSession(sessionID: sessionID)
+        sessions[windowID] = session
 
-        guard !Task.isCancelled, generation == expectedGeneration else { return }
+        session.startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let scWindow = await self.resolveShareableWindow(for: windowID) else {
+                self.handleStartFailure(windowIdentifier: windowID, sessionID: sessionID)
+                return
+            }
 
-        let windowsByIdentifier = Dictionary(
-            uniqueKeysWithValues: shareableContent.windows.map { ($0.windowID, $0) }
-        )
+            guard !Task.isCancelled, self.sessions[windowID]?.sessionID == sessionID else {
+                return
+            }
 
-        struct PreparedStream: @unchecked Sendable {
-            let windowIdentifier: CGWindowID
-            let stream: SCStream
-            let output: LiveStreamOutputAdapter
-            let queue: DispatchQueue
-        }
-
-        let preparedStreams: [PreparedStream] = requests.compactMap { request in
-            guard activeStreams[request.windowIdentifier] == nil else { return nil }
-            guard let scWindow = windowsByIdentifier[request.windowIdentifier] else { return nil }
-
+            // Capture at least 320px tall so live snapshots remain crisp when reused
+            // in Command-Tab cards as well as Dock previews.
+            let targetHeight = max(
+                request.targetPixelSize.height,
+                Self.minimumLiveStreamPixelHeight
+            )
             let pixelSize = PreviewDimensions.streamPixelSize(
                 windowSize: scWindow.frame.size,
-                targetHeight: request.targetPixelSize.height
+                targetHeight: targetHeight
             )
             let configuration = SCStreamConfiguration()
             configuration.width = pixelSize.width
@@ -291,16 +366,24 @@ public final class LiveWindowStreamManager {
 
             let filter = SCContentFilter(desktopIndependentWindow: scWindow)
             let queue = DispatchQueue(
-                label: "com.priyanshu.window-switcher.live-stream.\(request.windowIdentifier)",
+                label: "com.priyanshu.window-switcher.live-stream.\(windowID)",
                 qos: .userInteractive
             )
             let output = LiveStreamOutputAdapter(
-                windowIdentifier: request.windowIdentifier,
-                onFrame: { [weak self] windowIdentifier, frame in
-                    self?.deliverFrame(frame, for: windowIdentifier)
+                windowIdentifier: windowID,
+                sessionID: sessionID,
+                onFrame: { [weak self] deliveredWindowID, deliveredSessionID, frame in
+                    self?.deliverFrame(
+                        frame,
+                        for: deliveredWindowID,
+                        sessionID: deliveredSessionID
+                    )
                 },
-                onStop: { [weak self] windowIdentifier in
-                    self?.handleStreamStopped(for: windowIdentifier)
+                onStop: { [weak self] stoppedWindowID, stoppedSessionID in
+                    self?.handleStreamStopped(
+                        for: stoppedWindowID,
+                        sessionID: stoppedSessionID
+                    )
                 }
             )
             let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
@@ -308,92 +391,210 @@ public final class LiveWindowStreamManager {
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
             } catch {
                 output.markStopped()
-                return nil
+                self.handleStartFailure(windowIdentifier: windowID, sessionID: sessionID)
+                return
             }
-            return PreparedStream(
-                windowIdentifier: request.windowIdentifier,
+
+            // Attach the pending output BEFORE startCapture so frames arriving
+            // immediately for stationary windows are accepted instead of dropped.
+            session.pendingOutput = output
+            let streamBox = SCStreamBox(stream: stream)
+            let started = await Task.detached(priority: .userInitiated) {
+                do {
+                    try await streamBox.stream.startCapture()
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+
+            guard
+                started,
+                !Task.isCancelled,
+                self.sessions[windowID]?.sessionID == sessionID
+            else {
+                output.markStopped()
+                if started {
+                    Task.detached(priority: .utility) {
+                        try? await streamBox.stream.stopCapture()
+                    }
+                }
+                if !started {
+                    self.handleStartFailure(windowIdentifier: windowID, sessionID: sessionID)
+                }
+                return
+            }
+
+            session.startTask = nil
+            session.pendingOutput = nil
+            session.activeStream = ActiveWindowStream(
                 stream: stream,
                 output: output,
                 queue: queue
             )
         }
+    }
 
-        guard !preparedStreams.isEmpty else { return }
-
-        // Start all streams concurrently so multi-window Dock hovers reach 60fps immediately.
-        let startedStreams = await withTaskGroup(
-            of: PreparedStream?.self,
-            returning: [PreparedStream].self
-        ) { group in
-            for prepared in preparedStreams {
-                group.addTask(priority: .userInitiated) {
-                    do {
-                        try await prepared.stream.startCapture()
-                        return prepared
-                    } catch {
-                        prepared.output.markStopped()
-                        return nil
-                    }
-                }
-            }
-            var started: [PreparedStream] = []
-            started.reserveCapacity(preparedStreams.count)
-            for await result in group {
-                if let result {
-                    started.append(result)
-                }
-            }
-            return started
+    private func resolveShareableWindow(for windowIdentifier: CGWindowID) async -> SCWindow? {
+        guard !Task.isCancelled else { return nil }
+        if
+            let cachedAt = cachedShareableContentTimestamp,
+            ContinuousClock.now - cachedAt < Self.shareableContentCacheTTL,
+            let cachedWindow = cachedWindowsByIdentifier[windowIdentifier]
+        {
+            return cachedWindow
         }
 
-        guard !Task.isCancelled, generation == expectedGeneration else {
-            for started in startedStreams {
-                started.output.markStopped()
-                let box = SCStreamBox(stream: started.stream)
-                Task.detached(priority: .utility) {
-                    try? await box.stream.stopCapture()
-                }
-            }
-            return
+        // Coalesce concurrent per-window startup calls into a single SCShareableContent
+        // query and return its result directly (including misses or cancellation) so
+        // cancelling stopAll() never triggers a storm of replacement fetches.
+        if let inFlight = shareableContentFetchTask {
+            let box = await inFlight.value
+            guard !Task.isCancelled else { return nil }
+            return box?.windows[windowIdentifier]
         }
 
-        for started in startedStreams {
-            if activeStreams[started.windowIdentifier] != nil {
-                started.output.markStopped()
-                let box = SCStreamBox(stream: started.stream)
-                Task.detached(priority: .utility) {
-                    try? await box.stream.stopCapture()
-                }
-                continue
+        guard !Task.isCancelled else { return nil }
+        let fetchTask = Task<SCWindowMapBox?, Never> {
+            guard !Task.isCancelled else { return nil }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: false
+            ) else {
+                return nil
             }
-            activeStreams[started.windowIdentifier] = ActiveWindowStream(
-                stream: started.stream,
-                output: started.output,
-                queue: started.queue
+            guard !Task.isCancelled else { return nil }
+            return SCWindowMapBox(
+                windows: Dictionary(
+                    content.windows.map { ($0.windowID, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
             )
         }
+        shareableContentFetchTask = fetchTask
+        let fetchedBox = await fetchTask.value
+        let isStillOwner = shareableContentFetchTask == fetchTask
+        if isStillOwner {
+            shareableContentFetchTask = nil
+        }
+        guard isStillOwner, !Task.isCancelled, let fetched = fetchedBox?.windows else {
+            return nil
+        }
+        cachedWindowsByIdentifier = fetched
+        cachedShareableContentTimestamp = ContinuousClock.now
+        return fetched[windowIdentifier]
+    }
+
+    private func handleStartFailure(windowIdentifier: CGWindowID, sessionID: UUID) {
+        guard sessions[windowIdentifier]?.sessionID == sessionID else { return }
+        sessions.removeValue(forKey: windowIdentifier)
+        latestFrames.removeValue(forKey: windowIdentifier)
+        liveFrameWindowIdentifiers.remove(windowIdentifier)
+        capturedInitialSnapshots.remove(windowIdentifier)
+        failedUntil[windowIdentifier] = ContinuousClock.now + Self.failureCooldown
+        sinks[windowIdentifier]?.value?.clearLiveFrame()
     }
 
     private func deliverFrame(
         _ frame: CapturedLiveFrame,
-        for windowIdentifier: CGWindowID
+        for windowIdentifier: CGWindowID,
+        sessionID: UUID
     ) {
-        guard activeStreams[windowIdentifier] != nil else { return }
+        guard sessions[windowIdentifier]?.sessionID == sessionID else { return }
         latestFrames[windowIdentifier] = frame
+        liveFrameWindowIdentifiers.insert(windowIdentifier)
         if let sink = sinks[windowIdentifier]?.value {
             sink.displayLiveFrame(pixelBuffer: frame.pixelBuffer, surface: frame.surface)
         }
+        if capturedInitialSnapshots.insert(windowIdentifier).inserted {
+            exportSnapshotAsync(frame: frame, for: windowIdentifier)
+        }
     }
 
-    private func handleStreamStopped(for windowIdentifier: CGWindowID) {
-        activeStreams.removeValue(forKey: windowIdentifier)
+    private func handleStreamStopped(for windowIdentifier: CGWindowID, sessionID: UUID) {
+        guard sessions[windowIdentifier]?.sessionID == sessionID else { return }
+        if let frame = latestFrames.removeValue(forKey: windowIdentifier) {
+            exportSnapshotAsync(frame: frame, for: windowIdentifier)
+        }
+        sessions.removeValue(forKey: windowIdentifier)
+        liveFrameWindowIdentifiers.remove(windowIdentifier)
+        capturedInitialSnapshots.remove(windowIdentifier)
+        failedUntil[windowIdentifier] = ContinuousClock.now + Self.failureCooldown
+        sinks[windowIdentifier]?.value?.clearLiveFrame()
     }
 
     private func stopStream(for windowIdentifier: CGWindowID) {
-        if let session = activeStreams.removeValue(forKey: windowIdentifier) {
-            session.stop()
+        if let frame = latestFrames.removeValue(forKey: windowIdentifier) {
+            exportSnapshotAsync(frame: frame, for: windowIdentifier)
         }
-        latestFrames.removeValue(forKey: windowIdentifier)
+        liveFrameWindowIdentifiers.remove(windowIdentifier)
+        capturedInitialSnapshots.remove(windowIdentifier)
+        if let session = sessions.removeValue(forKey: windowIdentifier) {
+            session.cancelAndStop()
+        }
         sinks[windowIdentifier]?.value?.clearLiveFrame()
+    }
+
+    private func exportSnapshotAsync(
+        frame: CapturedLiveFrame,
+        for windowIdentifier: CGWindowID
+    ) {
+        guard onSnapshotCaptured != nil else { return }
+        let sequence = PreviewCaptureClock.next()
+        Task.detached(priority: .utility) { [weak self] in
+            guard let cgImage = Self.copyOwnedCGImage(from: frame.pixelBuffer) else {
+                return
+            }
+            let box = CapturedCGImageBox(image: cgImage)
+            await MainActor.run {
+                guard let self else { return }
+                let nsImage = NSImage(
+                    cgImage: box.image,
+                    size: NSSize(width: box.image.width, height: box.image.height)
+                )
+                self.onSnapshotCaptured?(windowIdentifier, nsImage, sequence)
+            }
+        }
+    }
+
+    private nonisolated static func copyOwnedCGImage(
+        from pixelBuffer: CVPixelBuffer
+    ) -> CGImage? {
+        guard !CVPixelBufferIsPlanar(pixelBuffer) else { return nil }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return nil
+        }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let byteCount = bytesPerRow * height
+        guard width > 0, height > 0, byteCount > 0 else { return nil }
+
+        // Copy raw BGRA bytes into an owned Data buffer so the cached CGImage
+        // never retains ScreenCaptureKit's IOSurface / CVPixelBuffer pool slot.
+        let copiedData = Data(bytes: baseAddress, count: byteCount)
+        guard let provider = CGDataProvider(data: copiedData as CFData) else {
+            return nil
+        }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 }

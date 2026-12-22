@@ -15,6 +15,8 @@ final class SwitcherController {
     private static let panelPadding: CGFloat = 18
     private static let captionHeight: CGFloat = 44
     private static let commandTabLiveStreamDelayNanoseconds: UInt64 = 250_000_000
+    private static let startupWarmupDelayNanoseconds: UInt64 = 3_000_000_000
+    private static let closeSuppressionTTL: Duration = .seconds(2.5)
 
     private let windowService: any WindowService
     private let settingsStore: SwitcherSettingsStore
@@ -24,17 +26,44 @@ final class SwitcherController {
     private var hostingController: NSHostingController<SwitcherView>!
     private var liveRefreshTimer: Timer?
     private var asyncRefreshTask: Task<Void, Never>?
+    private var asyncPreviewRefreshTask: Task<Void, Never>?
+    private var coldGlobalLoadTask: Task<Void, Never>?
+    private var dockHoverLoadTask: Task<Void, Never>?
     private var selectedPreviewRefreshTask: Task<Void, Never>?
     private var liveStreamStartTask: Task<Void, Never>?
+    private var activeWindowObservationTask: Task<Void, Never>?
+    private var warmUpTask: Task<Void, Never>?
+    private var refreshInFlight = false
+    private var refreshPending = false
+    private var refreshPendingPreserveSelection = true
+    private var activeRefreshRequestID: UInt64 = 0
+    private var previewRefreshInFlight = false
+    private var previewRefreshPending = false
+    private var previewRefreshPendingBestResolution = true
+    private var previewRefreshPendingOnlyUncovered = true
+    private var activePreviewRefreshRequestID: UInt64 = 0
+    private var coldInitialMovingForward = true
+    private var coldAdditionalSteps = 0
+    private var pendingColdCommit = false
+    private var isColdGlobalLoading = false
+    private var isGlobalWindowListProvisional = false
+    private var globalInitialMovingForward = true
+    private var userNavigatedManuallyInSession = false
+    private var pendingProvisionalCommit = false
+    private var isDockWindowListProvisional = false
+    private var intendedDockProcessIdentifier: pid_t?
+    private var dockHoverGeneration: UInt64 = 0
     private var menuOutsideClickMonitor: Any?
     private var menuLocalKeyMonitor: Any?
     private var lastObservedActiveWindowIdentifier: String?
     private var sessionScreen: NSScreen?
     private var sessionOriginWindowIdentifier: String?
     private var dockProcessIdentifier: pid_t?
+    private var dockIconFrame: CGRect?
     private var dockAnchorPoint: NSPoint?
-    private var suppressedDockWindowIdentifiers: Set<String> = []
+    private var suppressedDockWindowExpirations: [String: ContinuousClock.Instant] = [:]
     private var cachedGlobalWindows: [SwitchableWindow] = []
+    private var cachedDockWindowsByProcess: [pid_t: [SwitchableWindow]] = [:]
     private var windowSwitchRecency = WindowSwitchRecency()
     private var sessionToken: UInt64 = 0
     private var isMenuSession = false
@@ -42,6 +71,7 @@ final class SwitcherController {
 
     var onMenuSessionChanged: ((Bool) -> Void)?
     var onDockPreviewVisibilityChanged: ((Bool) -> Void)?
+    var onDockPanelFrameChanged: ((CGRect?) -> Void)?
 
     init(
         windowService: any WindowService,
@@ -83,6 +113,10 @@ final class SwitcherController {
         hostingController.view.layer?.cornerCurve = .continuous
         hostingController.view.layer?.masksToBounds = true
         panel.contentViewController = hostingController
+
+        liveStreamManager.onSnapshotCaptured = { [weak self] windowIdentifier, image, sequence in
+            self?.applyLivePreviewSnapshot(image, for: windowIdentifier, sequence: sequence)
+        }
     }
 
     func handle(_ gesture: CommandTabGesture) {
@@ -101,85 +135,258 @@ final class SwitcherController {
     }
 
     func observeActiveWindow() {
-        guard
-            !panel.isVisible,
-            let identifier = windowService.activeWindowIdentifier(),
-            identifier != lastObservedActiveWindowIdentifier
-        else {
-            return
+        guard !panel.isVisible else { return }
+
+        activeWindowObservationTask?.cancel()
+        activeWindowObservationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let identifier = await self.windowService.activeWindowIdentifierAsync()
+            guard
+                !Task.isCancelled,
+                !self.panel.isVisible,
+                let identifier,
+                identifier != self.lastObservedActiveWindowIdentifier
+            else {
+                return
+            }
+            self.lastObservedActiveWindowIdentifier = identifier
+            self.windowSwitchRecency.recordActivation(identifier)
         }
-        lastObservedActiveWindowIdentifier = identifier
-        windowSwitchRecency.recordActivation(identifier)
     }
 
     func handleApplicationTerminated(processIdentifier: pid_t) {
         windowService.pruneTerminatedProcess(processIdentifier)
         cachedGlobalWindows.removeAll { $0.processIdentifier == processIdentifier }
+        cachedDockWindowsByProcess.removeValue(forKey: processIdentifier)
         if dockProcessIdentifier == processIdentifier {
-            cancel()
+            dismissCurrentDockPanelPreservingOtherHover(for: processIdentifier)
         }
     }
 
     func warmCacheInBackground() {
+        warmUpTask?.cancel()
+        warmUpTask = Task { @MainActor [weak self] in
+            // Delay initial cache warm-up so login-item launch never competes with
+            // macOS session restoration or WindowServer startup.
+            try? await Task.sleep(nanoseconds: Self.startupWarmupDelayNanoseconds)
+            guard !Task.isCancelled, let self, !self.panel.isVisible else { return }
+
+            let settings = self.settingsStore.load()
+            let discovered = await self.windowService.discoverWindowsAsync(
+                includeMinimized: settings.includeMinimizedWindows,
+                processIdentifier: nil,
+                refreshPreviews: false,
+                previewRefreshLimit: nil,
+                priority: .utility,
+                maxConcurrentPreviewCaptures: 2
+            )
+            guard !Task.isCancelled, !self.panel.isVisible else { return }
+            self.cachedGlobalWindows = discovered
+            self.rebuildCachedDockWindows(from: discovered)
+            let currentIdentifier = await self.windowService.activeWindowIdentifierAsync()
+            guard !Task.isCancelled, !self.panel.isVisible else { return }
+            _ = self.windowSwitchRecency.reconcile(
+                discoveredWindowIdentifiers: discovered.map(\.id),
+                currentWindowIdentifier: currentIdentifier,
+                minimizedWindowIdentifiers: Set(
+                    discovered.lazy.filter(\.isMinimized).map(\.id)
+                )
+            )
+            self.warmUpTask = nil
+        }
+    }
+
+    func showForMenu() {
+        cancelPendingDockLoad()
+        prepareSession(menuSession: true)
+        if !cachedGlobalWindows.isEmpty {
+            let settings = settingsStore.load()
+            viewModel.showWindowTitles = settings.showWindowTitles
+            applyDiscoveredWindows(cachedGlobalWindows, selectedIdentifier: nil)
+            viewModel.selectedIndex = 0
+            showPanel()
+            installMenuDismissMonitors()
+            scheduleAsyncPreviewRefresh(bestResolution: true, onlyUncovered: false)
+            isLiveStreamingGlobal = true
+            syncLiveStreams()
+            loadWindowsAsync(preservingSelection: true)
+            return
+        }
+
+        let token = sessionToken
+        showPanel()
+        installMenuDismissMonitors()
         let settings = settingsStore.load()
-        Task { @MainActor [weak self] in
-            guard let self, !self.panel.isVisible else { return }
+        viewModel.showWindowTitles = settings.showWindowTitles
+        coldGlobalLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
             let discovered = await self.windowService.discoverWindowsAsync(
                 includeMinimized: settings.includeMinimizedWindows,
                 processIdentifier: nil,
                 refreshPreviews: false,
                 previewRefreshLimit: nil
             )
-            guard !self.panel.isVisible else { return }
-            self.cachedGlobalWindows = discovered
-            _ = self.windowSwitchRecency.reconcile(
-                discoveredWindowIdentifiers: discovered.map(\.id),
-                currentWindowIdentifier: self.windowService.focusedWindowIdentifier(in: discovered),
-                minimizedWindowIdentifiers: Set(
-                    discovered.lazy.filter(\.isMinimized).map(\.id)
-                )
+            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+                return
+            }
+            self.coldGlobalLoadTask = nil
+            self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
+            self.viewModel.selectedIndex = 0
+            self.sizeAndPositionPanel()
+            self.isLiveStreamingGlobal = true
+            self.syncLiveStreams()
+            self.scheduleAsyncPreviewRefresh(bestResolution: true, onlyUncovered: true)
+        }
+    }
+
+    var isShowingAnyDockPreview: Bool {
+        panel.isVisible && dockProcessIdentifier != nil
+    }
+
+    var isShowingGlobalSwitcher: Bool {
+        (panel.isVisible && dockProcessIdentifier == nil)
+            || isColdGlobalLoading
+            || pendingProvisionalCommit
+    }
+
+    func cancelPendingDockLoad() {
+        dockHoverGeneration &+= 1
+        intendedDockProcessIdentifier = nil
+        dockHoverLoadTask?.cancel()
+        dockHoverLoadTask = nil
+    }
+
+    func showDockWindows(
+        processIdentifier: pid_t,
+        iconFrame: CGRect? = nil,
+        anchorPoint: NSPoint? = nil
+    ) {
+        // Never allow passive Dock hovering to hijack an active Command-Tab or menu session.
+        guard !isShowingGlobalSwitcher else { return }
+
+        dockHoverGeneration &+= 1
+        let expectedGeneration = dockHoverGeneration
+        intendedDockProcessIdentifier = processIdentifier
+        dockHoverLoadTask?.cancel()
+        dockHoverLoadTask = nil
+
+        let resolvedAnchor = anchorPoint
+            ?? iconFrame.map { NSPoint(x: $0.midX, y: $0.midY) }
+            ?? NSEvent.mouseLocation
+        let cachedWindows = cachedDockWindows(for: processIdentifier)
+
+        if !cachedWindows.isEmpty {
+            // Fast path: swap immediately to cached windows (with up-to-date live
+            // snapshots) on MainActor with zero blocking IPC, then reconcile
+            // window list changes asynchronously in the background.
+            prepareDockSession(
+                processIdentifier: processIdentifier,
+                iconFrame: iconFrame,
+                anchorPoint: resolvedAnchor,
+                stopStreamsImmediately: false
             )
+            isDockWindowListProvisional = true
+            let settings = settingsStore.load()
+            viewModel.showWindowTitles = settings.showWindowTitles
+            let orderedCached = orderedDockWindows(
+                from: cachedWindows,
+                previouslyDisplayed: []
+            )
+            viewModel.windows = orderedCached
+            viewModel.selectedIndex = -1
+            showPanel()
+            syncLiveStreams()
+            loadWindowsAsync(preservingSelection: false)
+            scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
+            return
+        }
+
+        // Cold path: keep any existing Dock preview visible while discovering
+        // windows off the main thread so switching never flickers or stalls UI.
+        let settings = settingsStore.load()
+        dockHoverLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let discovered = await self.windowService.discoverWindowsAsync(
+                includeMinimized: settings.includeMinimizedWindows,
+                processIdentifier: processIdentifier,
+                refreshPreviews: false,
+                previewRefreshLimit: nil
+            )
+            guard
+                !Task.isCancelled,
+                !self.isShowingGlobalSwitcher,
+                self.dockHoverGeneration == expectedGeneration,
+                self.intendedDockProcessIdentifier == processIdentifier
+            else {
+                return
+            }
+            self.dockHoverLoadTask = nil
+            self.cachedDockWindowsByProcess[processIdentifier] = discovered
+            guard !discovered.isEmpty else {
+                // Hovered running app has zero open windows: dismiss whatever
+                // Dock preview was previously showing so stale cards don't linger.
+                if self.dockProcessIdentifier != nil {
+                    self.cancel()
+                }
+                return
+            }
+
+            self.prepareDockSession(
+                processIdentifier: processIdentifier,
+                iconFrame: iconFrame,
+                anchorPoint: resolvedAnchor,
+                stopStreamsImmediately: false
+            )
+            self.isDockWindowListProvisional = false
+            self.viewModel.showWindowTitles = settings.showWindowTitles
+            self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
+            self.viewModel.selectedIndex = -1
+            self.showPanel()
+            self.syncLiveStreams()
+            self.scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
         }
     }
 
-    func showForMenu() {
-        prepareSession(menuSession: true)
-        loadWindowsSync(
-            preservingSelection: false,
-            refreshCachedPreviews: false
-        )
-        viewModel.selectedIndex = 0
-        showPanel()
-        installMenuDismissMonitors()
-        scheduleAsyncPreviewRefresh(bestResolution: true)
-        isLiveStreamingGlobal = true
-        syncLiveStreams()
-    }
+    func handleDockClick(
+        processIdentifier: pid_t,
+        iconFrame: CGRect? = nil,
+        anchorPoint: NSPoint? = nil
+    ) -> DockClickResult {
+        cancelPendingDockLoad()
 
-    func showDockWindows(processIdentifier: pid_t) -> Bool {
-        prepareDockSession(processIdentifier: processIdentifier)
-        loadWindowsSync(
-            preservingSelection: false,
-            refreshCachedPreviews: false
-        )
-        guard !viewModel.windows.isEmpty else {
-            cancel()
-            return false
+        // Only trust the displayed Dock list directly once fresh reconciliation
+        // has confirmed it (never commit a click from a stale provisional cache).
+        if
+            isShowingDockWindows(processIdentifier: processIdentifier),
+            !isDockWindowListProvisional,
+            !viewModel.windows.isEmpty
+        {
+            switch viewModel.windows.count {
+            case 1:
+                let window = viewModel.windows[0]
+                windowSwitchRecency.recordSelection(window.id)
+                clearSession()
+                windowService.activate(window)
+                return .activatedWindow
+            default:
+                return .presentedWindows
+            }
         }
 
-        viewModel.selectedIndex = -1
-        showPanel()
-        syncLiveStreams()
-        scheduleAsyncPreviewRefresh(bestResolution: false, onlyMinimized: true)
-        return true
-    }
-
-    func handleDockClick(processIdentifier: pid_t) -> DockClickResult {
-        prepareDockSession(processIdentifier: processIdentifier)
+        let resolvedAnchor = anchorPoint
+            ?? iconFrame.map { NSPoint(x: $0.midX, y: $0.midY) }
+            ?? NSEvent.mouseLocation
+        prepareDockSession(
+            processIdentifier: processIdentifier,
+            iconFrame: iconFrame,
+            anchorPoint: resolvedAnchor,
+            stopStreamsImmediately: false
+        )
         loadWindowsSync(
             preservingSelection: false,
             refreshCachedPreviews: false
         )
+        isDockWindowListProvisional = false
 
         switch viewModel.windows.count {
         case 0:
@@ -195,12 +402,13 @@ final class SwitcherController {
             viewModel.selectedIndex = -1
             showPanel()
             syncLiveStreams()
-            scheduleAsyncPreviewRefresh(bestResolution: false, onlyMinimized: true)
+            scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
             return .presentedWindows
         }
     }
 
     func dismissDockPreview() {
+        cancelPendingDockLoad()
         guard dockProcessIdentifier != nil else { return }
         cancel()
     }
@@ -218,11 +426,32 @@ final class SwitcherController {
         clearSession()
     }
 
-    private func clearSession() {
+    private func clearSession(cancelPendingHover: Bool = true) {
         sessionToken &+= 1
         stopLiveUpdates()
+        if cancelPendingHover {
+            cancelPendingDockLoad()
+        }
+        coldGlobalLoadTask?.cancel()
+        coldGlobalLoadTask = nil
+        isColdGlobalLoading = false
+        coldInitialMovingForward = true
+        coldAdditionalSteps = 0
+        pendingColdCommit = false
+        isGlobalWindowListProvisional = false
+        globalInitialMovingForward = true
+        userNavigatedManuallyInSession = false
+        pendingProvisionalCommit = false
         asyncRefreshTask?.cancel()
         asyncRefreshTask = nil
+        asyncPreviewRefreshTask?.cancel()
+        asyncPreviewRefreshTask = nil
+        refreshInFlight = false
+        refreshPending = false
+        activeRefreshRequestID &+= 1
+        previewRefreshInFlight = false
+        previewRefreshPending = false
+        activePreviewRefreshRequestID &+= 1
         selectedPreviewRefreshTask?.cancel()
         selectedPreviewRefreshTask = nil
         liveStreamStartTask?.cancel()
@@ -234,61 +463,147 @@ final class SwitcherController {
             onMenuSessionChanged?(false)
         }
         isLiveStreamingGlobal = false
+        isDockWindowListProvisional = false
         panel.orderOut(nil)
         viewModel.windows = []
         viewModel.hoveredIndex = nil
         viewModel.needsVerticalScroll = false
+        viewModel.needsHorizontalScroll = false
         sessionScreen = nil
         sessionOriginWindowIdentifier = nil
         let hadDockPreview = dockProcessIdentifier != nil
         dockProcessIdentifier = nil
+        dockIconFrame = nil
         dockAnchorPoint = nil
-        suppressedDockWindowIdentifiers.removeAll()
+        suppressedDockWindowExpirations.removeAll()
         viewModel.isDockPreview = false
         viewModel.showsCloseButtons = false
         hostingController.view.layer?.masksToBounds = true
         panel.hasShadow = true
         if hadDockPreview {
+            onDockPanelFrameChanged?(nil)
             onDockPreviewVisibilityChanged?(false)
         }
     }
 
     private func cycle(by offset: Int) {
+        cancelPendingDockLoad()
         if dockProcessIdentifier != nil {
             cancel()
         }
 
+        // If a previous quick Command-Tab was still awaiting reconciliation to
+        // commit on release, supersede it cleanly for this brand-new gesture.
+        if pendingProvisionalCommit || (isColdGlobalLoading && pendingColdCommit) {
+            clearSession()
+        }
+
+        if isColdGlobalLoading {
+            coldAdditionalSteps += offset
+            return
+        }
+
         if !panel.isVisible {
             prepareSession(menuSession: false)
-            // Open immediately using cached downscaled previews (capturing only
-            // newly discovered windows), then refresh all thumbnails asynchronously
-            // off the main thread so Command-Tab appears without stall.
-            loadWindowsSync(
-                preservingSelection: false,
-                refreshCachedPreviews: false
-            )
-            guard !viewModel.windows.isEmpty else {
+            if !cachedGlobalWindows.isEmpty {
+                let settings = settingsStore.load()
+                viewModel.showWindowTitles = settings.showWindowTitles
+                isGlobalWindowListProvisional = true
+                globalInitialMovingForward = offset > 0
+                userNavigatedManuallyInSession = false
+                pendingProvisionalCommit = false
+                // Compute provisional ordering using a copy of recency so stale
+                // cached windows never mutate the authoritative MRU history.
+                applyDiscoveredWindows(
+                    cachedGlobalWindows,
+                    selectedIdentifier: nil,
+                    mutateRecency: false
+                )
+                guard !viewModel.windows.isEmpty else {
+                    showPanel()
+                    loadWindowsAsync(preservingSelection: false)
+                    return
+                }
+
+                sessionOriginWindowIdentifier = viewModel.windows.first?.id
+                viewModel.selectedIndex = InitialWindowSelection.index(
+                    windowCount: viewModel.windows.count,
+                    movingForward: offset > 0
+                )
                 showPanel()
+                loadWindowsAsync(preservingSelection: true)
+                if InitialWindowDiscovery.shouldRefreshPreviews(
+                    hasCachedWindows: true,
+                    isOpeningSwitcher: true
+                ) {
+                    scheduleAsyncPreviewRefresh(bestResolution: true, onlyUncovered: false)
+                }
+                scheduleDelayedGlobalLiveStreams()
                 return
             }
 
-            sessionOriginWindowIdentifier = viewModel.windows.first?.id
-            viewModel.selectedIndex = InitialWindowSelection.index(
-                windowCount: viewModel.windows.count,
-                movingForward: offset > 0
-            )
-            showPanel()
-            if InitialWindowDiscovery.shouldRefreshPreviews(
-                hasCachedWindows: !cachedGlobalWindows.isEmpty,
-                isOpeningSwitcher: true
-            ) {
-                scheduleAsyncPreviewRefresh(bestResolution: true)
+            // Cold start (e.g., Command-Tab pressed right after login before the
+            // delayed warm-up ran): discover off MainActor while capturing any
+            // subsequent Tab presses or early Command release cleanly.
+            let token = sessionToken
+            isColdGlobalLoading = true
+            coldInitialMovingForward = offset > 0
+            coldAdditionalSteps = 0
+            pendingColdCommit = false
+            let settings = settingsStore.load()
+            viewModel.showWindowTitles = settings.showWindowTitles
+            coldGlobalLoadTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let discovered = await self.windowService.discoverWindowsAsync(
+                    includeMinimized: settings.includeMinimizedWindows,
+                    processIdentifier: nil,
+                    refreshPreviews: false,
+                    previewRefreshLimit: nil
+                )
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                self.isColdGlobalLoading = false
+                self.coldGlobalLoadTask = nil
+                self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
+                guard !self.viewModel.windows.isEmpty else {
+                    if self.pendingColdCommit {
+                        self.cancel()
+                    } else {
+                        self.showPanel()
+                    }
+                    return
+                }
+
+                self.sessionOriginWindowIdentifier = self.viewModel.windows.first?.id
+                let count = self.viewModel.windows.count
+                let base = InitialWindowSelection.index(
+                    windowCount: count,
+                    movingForward: self.coldInitialMovingForward
+                )
+                let extra = self.coldAdditionalSteps
+                self.coldAdditionalSteps = 0
+                self.viewModel.selectedIndex = ((base + extra) % count + count) % count
+
+                if self.pendingColdCommit {
+                    self.pendingColdCommit = false
+                    if let selected = self.viewModel.selectedWindow {
+                        self.windowSwitchRecency.recordSelection(selected.id)
+                        self.clearSession()
+                        self.windowService.activate(selected)
+                    } else {
+                        self.cancel()
+                    }
+                    return
+                }
+
+                self.showPanel()
+                self.scheduleAsyncPreviewRefresh(bestResolution: true, onlyUncovered: true)
+                self.scheduleDelayedGlobalLiveStreams()
             }
-            scheduleDelayedGlobalLiveStreams()
             return
         }
 
         guard !viewModel.windows.isEmpty else { return }
+        userNavigatedManuallyInSession = true
         viewModel.selectedIndex = (
             viewModel.selectedIndex + offset + viewModel.windows.count
         ) % viewModel.windows.count
@@ -316,18 +631,26 @@ final class SwitcherController {
     }
 
     private func loadWindowsAsync(preservingSelection: Bool) {
+        // Single-flight coalescing: never cancel an in-flight structural discovery
+        // when the 500ms timer ticks again, so slow discoveries still complete
+        // and apply rather than starving forever.
+        if refreshInFlight {
+            refreshPending = true
+            refreshPendingPreserveSelection = refreshPendingPreserveSelection && preservingSelection
+            return
+        }
+
         let token = sessionToken
         let targetDockPID = dockProcessIdentifier
-        let selectedIdentifier = preservingSelection ? viewModel.selectedWindow?.id : nil
         let settings = settingsStore.load()
         viewModel.showWindowTitles = settings.showWindowTitles
-
-        // When live 60fps SCStream video is active for Dock or sustained Command-Tab,
-        // avoid redundant static thumbnail recaptures during structural refreshes.
         let shouldRefreshCachedPreviews = targetDockPID == nil && !isLiveStreamingGlobal
         let refreshLimit: Int? = panel.isVisible && targetDockPID == nil ? 4 : nil
 
-        asyncRefreshTask?.cancel()
+        refreshInFlight = true
+        refreshPending = false
+        activeRefreshRequestID &+= 1
+        let requestID = activeRefreshRequestID
         asyncRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let discoveredWindows = await self.windowService.discoverWindowsAsync(
@@ -336,39 +659,140 @@ final class SwitcherController {
                 refreshPreviews: shouldRefreshCachedPreviews,
                 previewRefreshLimit: refreshLimit
             )
-            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+            // Verify session and request ownership BEFORE mutating shared
+            // single-flight state so a cancelled task can never corrupt a newer session.
+            guard
+                !Task.isCancelled,
+                self.sessionToken == token,
+                self.activeRefreshRequestID == requestID
+            else {
                 return
             }
-            self.applyDiscoveredWindows(
-                discoveredWindows,
-                selectedIdentifier: selectedIdentifier
-            )
+
+            self.refreshInFlight = false
+            self.asyncRefreshTask = nil
+
+            guard self.panel.isVisible || self.pendingProvisionalCommit else {
+                return
+            }
+
+            if targetDockPID != nil {
+                self.isDockWindowListProvisional = false
+                let latestSelectedIdentifier = preservingSelection
+                    ? self.viewModel.selectedWindow?.id
+                    : nil
+                self.applyDiscoveredWindows(
+                    discoveredWindows,
+                    selectedIdentifier: latestSelectedIdentifier
+                )
+            } else if self.isGlobalWindowListProvisional {
+                let shouldRecomputeInitial = !self.userNavigatedManuallyInSession
+                let latestSelectedIdentifier = shouldRecomputeInitial
+                    ? nil
+                    : self.viewModel.selectedWindow?.id
+                self.applyDiscoveredWindows(
+                    discoveredWindows,
+                    selectedIdentifier: latestSelectedIdentifier,
+                    useFocusedWindowForRecency: true
+                )
+                self.isGlobalWindowListProvisional = false
+                self.sessionOriginWindowIdentifier = self.viewModel.windows.first?.id
+                if shouldRecomputeInitial, !self.viewModel.windows.isEmpty {
+                    self.viewModel.selectedIndex = InitialWindowSelection.index(
+                        windowCount: self.viewModel.windows.count,
+                        movingForward: self.globalInitialMovingForward
+                    )
+                }
+
+                if self.pendingProvisionalCommit {
+                    self.pendingProvisionalCommit = false
+                    if let selected = self.viewModel.selectedWindow {
+                        self.windowSwitchRecency.recordSelection(selected.id)
+                        self.clearSession()
+                        self.windowService.activate(selected)
+                    } else {
+                        self.cancel()
+                    }
+                    return
+                }
+            } else {
+                // Read the LATEST selected window identifier AFTER awaiting discovery
+                // so keyboard navigation during discovery is never reverted.
+                let latestSelectedIdentifier = preservingSelection
+                    ? self.viewModel.selectedWindow?.id
+                    : nil
+                self.applyDiscoveredWindows(
+                    discoveredWindows,
+                    selectedIdentifier: latestSelectedIdentifier
+                )
+            }
+
+            guard self.panel.isVisible, self.sessionToken == token else { return }
+
             if self.dockProcessIdentifier != nil || self.isLiveStreamingGlobal {
                 self.syncLiveStreams()
+                self.scheduleAsyncPreviewRefresh(
+                    bestResolution: self.dockProcessIdentifier == nil,
+                    onlyUncovered: true
+                )
+            }
+
+            if self.refreshPending {
+                let nextPreserve = self.refreshPendingPreserveSelection
+                self.refreshPending = false
+                self.refreshPendingPreserveSelection = true
+                self.loadWindowsAsync(preservingSelection: nextPreserve)
             }
         }
     }
 
     private func scheduleAsyncPreviewRefresh(
         bestResolution: Bool,
-        onlyMinimized: Bool = false
+        onlyUncovered: Bool
     ) {
+        // Single-flight coalescing prevents 500ms timer ticks from cancelling and
+        // starving static preview captures for off-Space/minimized/>8th windows.
+        if previewRefreshInFlight {
+            previewRefreshPending = true
+            previewRefreshPendingBestResolution = previewRefreshPendingBestResolution || bestResolution
+            previewRefreshPendingOnlyUncovered = previewRefreshPendingOnlyUncovered && onlyUncovered
+            return
+        }
+
         let token = sessionToken
-        let targets = onlyMinimized
-            ? viewModel.windows.filter(\.isMinimized)
-            : viewModel.windows
+        let liveIDs = liveStreamManager.streamingWindowIdentifiers
+        let targets: [SwitchableWindow]
+        if onlyUncovered {
+            targets = viewModel.windows.filter { window in
+                guard let id = window.windowIdentifier else { return false }
+                return window.isMinimized || !window.isOnscreen || !liveIDs.contains(id)
+            }
+        } else {
+            targets = viewModel.windows
+        }
         guard !targets.isEmpty else { return }
 
-        asyncRefreshTask?.cancel()
-        asyncRefreshTask = Task { @MainActor [weak self] in
+        previewRefreshInFlight = true
+        previewRefreshPending = false
+        activePreviewRefreshRequestID &+= 1
+        let requestID = activePreviewRefreshRequestID
+        asyncPreviewRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let updatedPreviews = await self.windowService.refreshPreviewsAsync(
                 for: targets,
                 bestResolution: bestResolution
             )
-            guard !Task.isCancelled, self.sessionToken == token, self.panel.isVisible else {
+            guard
+                !Task.isCancelled,
+                self.sessionToken == token,
+                self.activePreviewRefreshRequestID == requestID
+            else {
                 return
             }
+            self.previewRefreshInFlight = false
+            self.asyncPreviewRefreshTask = nil
+
+            guard self.panel.isVisible else { return }
             for window in self.viewModel.windows {
                 if
                     let windowID = window.windowIdentifier,
@@ -376,6 +800,18 @@ final class SwitcherController {
                 {
                     window.preview = image
                 }
+            }
+
+            if self.previewRefreshPending {
+                let nextBest = self.previewRefreshPendingBestResolution
+                let nextOnlyUncovered = self.previewRefreshPendingOnlyUncovered
+                self.previewRefreshPending = false
+                self.previewRefreshPendingBestResolution = false
+                self.previewRefreshPendingOnlyUncovered = true
+                self.scheduleAsyncPreviewRefresh(
+                    bestResolution: nextBest,
+                    onlyUncovered: nextOnlyUncovered
+                )
             }
         }
     }
@@ -435,8 +871,26 @@ final class SwitcherController {
             ? max(1, viewModel.previewHeight - DockWindowPreviewLayout.bottomChrome)
             : max(1, viewModel.previewHeight)
 
-        let requests: [LiveStreamRequest] = viewModel.windows.compactMap { window in
-            guard !window.isMinimized, let windowID = window.windowIdentifier else {
+        // Prioritize the currently selected window first, and skip minimized or
+        // off-Space windows so stream slots are never wasted on surfaces that
+        // ScreenCaptureKit cannot deliver frames for.
+        var prioritizedWindows = viewModel.windows
+        if
+            dockProcessIdentifier == nil,
+            let selected = viewModel.selectedWindow,
+            let selectedIndex = prioritizedWindows.firstIndex(where: { $0.id == selected.id }),
+            selectedIndex > 0
+        {
+            prioritizedWindows.remove(at: selectedIndex)
+            prioritizedWindows.insert(selected, at: 0)
+        }
+
+        let requests: [LiveStreamRequest] = prioritizedWindows.compactMap { window in
+            guard
+                !window.isMinimized,
+                window.isOnscreen,
+                let windowID = window.windowIdentifier
+            else {
                 return nil
             }
             let widthPoints = dockProcessIdentifier != nil
@@ -458,52 +912,41 @@ final class SwitcherController {
 
     private func applyDiscoveredWindows(
         _ discoveredWindows: [SwitchableWindow],
-        selectedIdentifier: String?
+        selectedIdentifier: String?,
+        useFocusedWindowForRecency: Bool = false,
+        mutateRecency: Bool = true
     ) {
         let previousIDs = viewModel.windows.map(\.id)
         let previousBounds = viewModel.windows.map(\.bounds)
         let existingByID = Dictionary(
-            uniqueKeysWithValues: viewModel.windows.map { ($0.id, $0) }
+            viewModel.windows.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
 
-        if dockProcessIdentifier != nil {
+        if let dockPID = dockProcessIdentifier {
+            let now = ContinuousClock.now
             let discoveredIdentifiers = Set(discoveredWindows.map(\.id))
-            suppressedDockWindowIdentifiers = suppressedDockWindowIdentifiers.filter {
-                discoveredIdentifiers.contains($0)
+            suppressedDockWindowExpirations = suppressedDockWindowExpirations.filter {
+                discoveredIdentifiers.contains($0.key) && $0.value > now
             }
             let availableWindows = discoveredWindows.filter {
-                !suppressedDockWindowIdentifiers.contains($0.id)
+                suppressedDockWindowExpirations[$0.id] == nil
             }
-            let windowsByIdentifier = Dictionary(
-                uniqueKeysWithValues: availableWindows.map { ($0.id, $0) }
+            cachedDockWindowsByProcess[dockPID] = availableWindows
+            let ordered = orderedDockWindows(
+                from: availableWindows,
+                previouslyDisplayed: viewModel.windows
             )
-            let discoveryRanks = Dictionary(
-                uniqueKeysWithValues: availableWindows.enumerated().map {
-                    ($0.element.id, $0.offset)
-                }
-            )
-            let creationOrderedIdentifiers = availableWindows.sorted { lhs, rhs in
-                switch (lhs.windowIdentifier, rhs.windowIdentifier) {
-                case let (lhsIdentifier?, rhsIdentifier?)
-                    where lhsIdentifier != rhsIdentifier:
-                    return lhsIdentifier < rhsIdentifier
-                default:
-                    return discoveryRanks[lhs.id, default: Int.max]
-                        < discoveryRanks[rhs.id, default: Int.max]
-                }
-            }.map(\.id)
-            let orderedIdentifiers = DockPreviewOrdering.identifiers(
-                discoveredIdentifiers: availableWindows.map(\.id),
-                previouslyDisplayedIdentifiers: viewModel.windows.map(\.id),
-                creationOrderedIdentifiers: creationOrderedIdentifiers
-            )
-            let nextWindows: [SwitchableWindow] = orderedIdentifiers.compactMap { id in
-                guard let discovered = windowsByIdentifier[id] else { return nil }
-                if let existing = existingByID[id] {
+            let nextWindows: [SwitchableWindow] = ordered.map { discovered in
+                if let existing = existingByID[discovered.id] {
                     existing.update(from: discovered)
                     return existing
                 }
                 return discovered
+            }
+            if nextWindows.isEmpty {
+                dismissCurrentDockPanelPreservingOtherHover(for: dockPID)
+                return
             }
             if nextWindows.map(\.id) != previousIDs {
                 viewModel.windows = nextWindows
@@ -519,21 +962,36 @@ final class SwitcherController {
             return
         }
 
-        cachedGlobalWindows = discoveredWindows
+        if mutateRecency {
+            cachedGlobalWindows = discoveredWindows
+            rebuildCachedDockWindows(from: discoveredWindows)
+        }
         let windowsByIdentifier = Dictionary(
-            uniqueKeysWithValues: discoveredWindows.map { ($0.id, $0) }
+            discoveredWindows.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
         )
         let discoveredIdentifiers = discoveredWindows.map(\.id)
-        let currentIdentifier = panel.isVisible
+        let currentIdentifier = (panel.isVisible && !useFocusedWindowForRecency)
             ? sessionOriginWindowIdentifier
             : windowService.focusedWindowIdentifier(in: discoveredWindows)
-        let orderedIdentifiers = windowSwitchRecency.reconcile(
-            discoveredWindowIdentifiers: discoveredIdentifiers,
-            currentWindowIdentifier: currentIdentifier,
-            minimizedWindowIdentifiers: Set(
-                discoveredWindows.lazy.filter(\.isMinimized).map(\.id)
-            )
+        let minimizedIdentifiers = Set(
+            discoveredWindows.lazy.filter(\.isMinimized).map(\.id)
         )
+        let orderedIdentifiers: [String]
+        if mutateRecency {
+            orderedIdentifiers = windowSwitchRecency.reconcile(
+                discoveredWindowIdentifiers: discoveredIdentifiers,
+                currentWindowIdentifier: currentIdentifier,
+                minimizedWindowIdentifiers: minimizedIdentifiers
+            )
+        } else {
+            var previewRecency = windowSwitchRecency
+            orderedIdentifiers = previewRecency.reconcile(
+                discoveredWindowIdentifiers: discoveredIdentifiers,
+                currentWindowIdentifier: currentIdentifier,
+                minimizedWindowIdentifiers: minimizedIdentifiers
+            )
+        }
         let nextWindows: [SwitchableWindow] = orderedIdentifiers.compactMap { id in
             guard let discovered = windowsByIdentifier[id] else { return nil }
             if let existing = existingByID[id] {
@@ -620,9 +1078,10 @@ final class SwitcherController {
                     previewHeight: dockPreviewHeight
                 )
             }
-            let width = panelPadding * 2
+            let rawWidth = panelPadding * 2
                 + cardWidths.reduce(0, +)
                 + spacingWidth
+            let width = min(rawWidth, availableWidth)
             let panelHeight = panelPadding * 2
                 + DockWindowPreviewLayout.captionHeight
                 + dockPreviewHeight
@@ -631,9 +1090,11 @@ final class SwitcherController {
             viewModel.cardWidth = cardWidths.first ?? 200
             viewModel.previewHeight = dockPreviewHeight
             viewModel.needsVerticalScroll = false
+            viewModel.needsHorizontalScroll = rawWidth > availableWidth
 
-            let origin = dockPanelOrigin(
-                panelSize: NSSize(width: width, height: panelHeight),
+            let origin = DockPanelPlacement.origin(
+                panelSize: CGSize(width: width, height: panelHeight),
+                iconFrame: dockIconFrame,
                 anchorPoint: dockAnchorPoint ?? NSEvent.mouseLocation,
                 screenFrame: screen?.frame ?? visibleFrame,
                 visibleFrame: visibleFrame
@@ -649,8 +1110,14 @@ final class SwitcherController {
                     panel.animator().setFrame(frame, display: true)
                 }
             } else {
-                panel.setFrame(frame, display: true)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.setFrame(frame, display: false)
+                hostingController.view.layoutSubtreeIfNeeded()
+                panel.displayIfNeeded()
+                CATransaction.commit()
             }
+            onDockPanelFrameChanged?(frame)
             return
         }
 
@@ -716,6 +1183,35 @@ final class SwitcherController {
     }
 
     private func commit() {
+        if isColdGlobalLoading {
+            pendingColdCommit = true
+            return
+        }
+
+        if pendingProvisionalCommit {
+            return
+        }
+
+        // If Command was released while showing a provisional cached global list
+        // and the user didn't explicitly navigate further, hide the overlay right
+        // away and activate once the in-flight reconciliation resolves the true
+        // previous window (preventing stale/closed window activation).
+        if
+            panel.isVisible,
+            dockProcessIdentifier == nil,
+            isGlobalWindowListProvisional,
+            !userNavigatedManuallyInSession,
+            refreshInFlight
+        {
+            pendingProvisionalCommit = true
+            stopLiveUpdates()
+            liveStreamStartTask?.cancel()
+            liveStreamStartTask = nil
+            liveStreamManager.stopAll()
+            panel.orderOut(nil)
+            return
+        }
+
         guard panel.isVisible, let selected = viewModel.selectedWindow else {
             cancel()
             return
@@ -728,8 +1224,16 @@ final class SwitcherController {
 
     private func selectAndCommit(_ index: Int) {
         guard viewModel.windows.indices.contains(index) else { return }
+        userNavigatedManuallyInSession = true
         viewModel.selectedIndex = index
         commit()
+    }
+
+    private func dismissCurrentDockPanelPreservingOtherHover(for dismissedPID: pid_t) {
+        let keepOtherHoverLoad =
+            intendedDockProcessIdentifier != nil
+            && intendedDockProcessIdentifier != dismissedPID
+        clearSession(cancelPendingHover: !keepOtherHoverLoad)
     }
 
     private func quitSelectedApplication() {
@@ -756,10 +1260,109 @@ final class SwitcherController {
         liveRefreshTimer = nil
     }
 
+    private func rebuildCachedDockWindows(from discoveredWindows: [SwitchableWindow]) {
+        cachedDockWindowsByProcess = Dictionary(
+            grouping: discoveredWindows,
+            by: \.processIdentifier
+        )
+    }
+
+    private func cachedDockWindows(for processIdentifier: pid_t) -> [SwitchableWindow] {
+        let now = ContinuousClock.now
+        let candidates = cachedDockWindowsByProcess[processIdentifier]
+            ?? cachedGlobalWindows.filter { $0.processIdentifier == processIdentifier }
+        let settings = settingsStore.load()
+        return candidates.filter { window in
+            let suppressed = suppressedDockWindowExpirations[window.id].map { $0 > now } ?? false
+            return (settings.includeMinimizedWindows || !window.isMinimized) && !suppressed
+        }
+    }
+
+    private func orderedDockWindows(
+        from availableWindows: [SwitchableWindow],
+        previouslyDisplayed: [SwitchableWindow]
+    ) -> [SwitchableWindow] {
+        let windowsByIdentifier = Dictionary(
+            availableWindows.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let discoveryRanks = Dictionary(
+            availableWindows.enumerated().map { ($0.element.id, $0.offset) },
+            uniquingKeysWith: { min($0, $1) }
+        )
+        let creationOrderedIdentifiers = availableWindows.sorted { lhs, rhs in
+            switch (lhs.windowIdentifier, rhs.windowIdentifier) {
+            case let (lhsIdentifier?, rhsIdentifier?)
+                where lhsIdentifier != rhsIdentifier:
+                return lhsIdentifier < rhsIdentifier
+            default:
+                return discoveryRanks[lhs.id, default: Int.max]
+                    < discoveryRanks[rhs.id, default: Int.max]
+            }
+        }.map(\.id)
+        let orderedIdentifiers = DockPreviewOrdering.identifiers(
+            discoveredIdentifiers: availableWindows.map(\.id),
+            previouslyDisplayedIdentifiers: previouslyDisplayed.map(\.id),
+            creationOrderedIdentifiers: creationOrderedIdentifiers
+        )
+        return orderedIdentifiers.compactMap { windowsByIdentifier[$0] }
+    }
+
+    private func applyLivePreviewSnapshot(
+        _ image: NSImage,
+        for windowIdentifier: CGWindowID,
+        sequence: UInt64
+    ) {
+        let ownerPID = viewModel.windows.first { $0.windowIdentifier == windowIdentifier }?.processIdentifier
+            ?? cachedGlobalWindows.first { $0.windowIdentifier == windowIdentifier }?.processIdentifier
+        guard windowService.updateCachedPreview(
+            image,
+            for: windowIdentifier,
+            processIdentifier: ownerPID,
+            sequence: sequence
+        ) else {
+            return
+        }
+        for window in viewModel.windows where window.windowIdentifier == windowIdentifier {
+            window.preview = image
+        }
+        for window in cachedGlobalWindows where window.windowIdentifier == windowIdentifier {
+            window.preview = image
+        }
+        for windows in cachedDockWindowsByProcess.values {
+            for window in windows where window.windowIdentifier == windowIdentifier {
+                window.preview = image
+            }
+        }
+    }
+
     private func prepareSession(menuSession: Bool) {
         sessionToken &+= 1
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        cancelPendingDockLoad()
+        coldGlobalLoadTask?.cancel()
+        coldGlobalLoadTask = nil
+        isColdGlobalLoading = false
+        coldInitialMovingForward = true
+        coldAdditionalSteps = 0
+        pendingColdCommit = false
+        isGlobalWindowListProvisional = false
+        globalInitialMovingForward = true
+        userNavigatedManuallyInSession = false
+        pendingProvisionalCommit = false
+        activeWindowObservationTask?.cancel()
+        activeWindowObservationTask = nil
         asyncRefreshTask?.cancel()
         asyncRefreshTask = nil
+        asyncPreviewRefreshTask?.cancel()
+        asyncPreviewRefreshTask = nil
+        refreshInFlight = false
+        refreshPending = false
+        activeRefreshRequestID &+= 1
+        previewRefreshInFlight = false
+        previewRefreshPending = false
+        activePreviewRefreshRequestID &+= 1
         selectedPreviewRefreshTask?.cancel()
         selectedPreviewRefreshTask = nil
         liveStreamStartTask?.cancel()
@@ -768,16 +1371,24 @@ final class SwitcherController {
         removeMenuDismissMonitors()
 
         sessionScreen = screenContainingPointer()
+        let hadDockPreview = dockProcessIdentifier != nil
         dockProcessIdentifier = nil
+        dockIconFrame = nil
         dockAnchorPoint = nil
         isLiveStreamingGlobal = false
+        isDockWindowListProvisional = false
         viewModel.isDockPreview = false
         viewModel.showsCloseButtons = false
         viewModel.hoveredIndex = nil
         viewModel.needsVerticalScroll = false
+        viewModel.needsHorizontalScroll = false
         hostingController.view.layer?.masksToBounds = true
         panel.hasShadow = true
-        suppressedDockWindowIdentifiers.removeAll()
+        suppressedDockWindowExpirations.removeAll()
+        if hadDockPreview {
+            onDockPanelFrameChanged?(nil)
+            onDockPreviewVisibilityChanged?(false)
+        }
 
         if isMenuSession != menuSession {
             isMenuSession = menuSession
@@ -785,10 +1396,37 @@ final class SwitcherController {
         }
     }
 
-    private func prepareDockSession(processIdentifier: pid_t) {
+    private func prepareDockSession(
+        processIdentifier: pid_t,
+        iconFrame: CGRect?,
+        anchorPoint: NSPoint,
+        stopStreamsImmediately: Bool = true
+    ) {
         sessionToken &+= 1
+        warmUpTask?.cancel()
+        warmUpTask = nil
+        coldGlobalLoadTask?.cancel()
+        coldGlobalLoadTask = nil
+        isColdGlobalLoading = false
+        coldInitialMovingForward = true
+        coldAdditionalSteps = 0
+        pendingColdCommit = false
+        isGlobalWindowListProvisional = false
+        globalInitialMovingForward = true
+        userNavigatedManuallyInSession = false
+        pendingProvisionalCommit = false
+        activeWindowObservationTask?.cancel()
+        activeWindowObservationTask = nil
         asyncRefreshTask?.cancel()
         asyncRefreshTask = nil
+        asyncPreviewRefreshTask?.cancel()
+        asyncPreviewRefreshTask = nil
+        refreshInFlight = false
+        refreshPending = false
+        activeRefreshRequestID &+= 1
+        previewRefreshInFlight = false
+        previewRefreshPending = false
+        activePreviewRefreshRequestID &+= 1
         selectedPreviewRefreshTask?.cancel()
         selectedPreviewRefreshTask = nil
         liveStreamStartTask?.cancel()
@@ -803,18 +1441,22 @@ final class SwitcherController {
             let dockProcessIdentifier,
             dockProcessIdentifier != processIdentifier
         {
-            suppressedDockWindowIdentifiers.removeAll()
-            liveStreamManager.stopAll()
+            suppressedDockWindowExpirations.removeAll()
+            if stopStreamsImmediately {
+                liveStreamManager.stopAll()
+            }
         }
         sessionScreen = screenContainingPointer()
         sessionOriginWindowIdentifier = nil
         dockProcessIdentifier = processIdentifier
-        dockAnchorPoint = NSEvent.mouseLocation
+        dockIconFrame = iconFrame
+        dockAnchorPoint = anchorPoint
         isLiveStreamingGlobal = false
         viewModel.isDockPreview = true
         viewModel.showsCloseButtons = true
         viewModel.hoveredIndex = nil
         viewModel.needsVerticalScroll = false
+        viewModel.needsHorizontalScroll = false
         hostingController.view.layer?.masksToBounds = false
         panel.hasShadow = false
     }
@@ -875,7 +1517,7 @@ final class SwitcherController {
 
     private func closeDockWindow(at index: Int) {
         guard
-            dockProcessIdentifier != nil,
+            let dockPID = dockProcessIdentifier,
             viewModel.windows.indices.contains(index)
         else {
             return
@@ -883,94 +1525,48 @@ final class SwitcherController {
 
         let token = sessionToken
         let window = viewModel.windows[index]
-        suppressedDockWindowIdentifiers.insert(window.id)
+        suppressedDockWindowExpirations[window.id] = ContinuousClock.now + Self.closeSuppressionTTL
         stopLiveUpdates()
         _ = withAnimation(.easeOut(duration: 0.14)) {
             viewModel.windows.remove(at: index)
         }
+        cachedDockWindowsByProcess[dockPID]?.removeAll { $0.id == window.id }
         syncLiveStreams()
         if !viewModel.windows.isEmpty {
             sizeAndPositionPanel(animated: true)
         }
-        windowService.close(window)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard let self else { return }
+            let closed = await self.windowService.closeAsync(window)
+            if !closed {
+                self.suppressedDockWindowExpirations.removeValue(forKey: window.id)
+            } else {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
             guard
-                let self,
                 self.sessionToken == token,
-                self.dockProcessIdentifier != nil
+                self.dockProcessIdentifier == dockPID
             else {
                 return
             }
             let settings = self.settingsStore.load()
             let discovered = await self.windowService.discoverWindowsAsync(
                 includeMinimized: settings.includeMinimizedWindows,
-                processIdentifier: self.dockProcessIdentifier,
+                processIdentifier: dockPID,
                 refreshPreviews: false,
                 previewRefreshLimit: nil
             )
-            guard self.sessionToken == token, self.dockProcessIdentifier != nil else {
+            guard self.sessionToken == token, self.dockProcessIdentifier == dockPID else {
                 return
             }
             self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
             if self.viewModel.windows.isEmpty {
-                self.cancel()
+                self.dismissCurrentDockPanelPreservingOtherHover(for: dockPID)
             } else {
                 self.syncLiveStreams()
                 self.startLiveUpdates()
             }
         }
-    }
-
-    private func dockPanelOrigin(
-        panelSize: NSSize,
-        anchorPoint: NSPoint,
-        screenFrame: NSRect,
-        visibleFrame: NSRect
-    ) -> NSPoint {
-        let margin: CGFloat = 12
-        let bottomInset = visibleFrame.minY - screenFrame.minY
-        let leftInset = visibleFrame.minX - screenFrame.minX
-        let rightInset = screenFrame.maxX - visibleFrame.maxX
-        let largestInset = max(bottomInset, leftInset, rightInset)
-        let dockIsOnLeft = largestInset > 1
-            ? leftInset == largestInset
-            : anchorPoint.x - screenFrame.minX < anchorPoint.y - screenFrame.minY
-                && anchorPoint.x - screenFrame.minX < screenFrame.maxX - anchorPoint.x
-        let dockIsOnRight = largestInset > 1
-            ? rightInset == largestInset
-            : screenFrame.maxX - anchorPoint.x < anchorPoint.y - screenFrame.minY
-                && screenFrame.maxX - anchorPoint.x < anchorPoint.x - screenFrame.minX
-
-        // Auto-hidden Docks do not reserve space in visibleFrame, so fall back
-        // to the screen edge nearest the Dock icon under the pointer.
-        if dockIsOnLeft {
-            return NSPoint(
-                x: visibleFrame.minX + margin,
-                y: min(
-                    max(anchorPoint.y - panelSize.height / 2, visibleFrame.minY),
-                    visibleFrame.maxY - panelSize.height
-                )
-            )
-        }
-
-        if dockIsOnRight {
-            return NSPoint(
-                x: visibleFrame.maxX - panelSize.width - margin,
-                y: min(
-                    max(anchorPoint.y - panelSize.height / 2, visibleFrame.minY),
-                    visibleFrame.maxY - panelSize.height
-                )
-            )
-        }
-
-        return NSPoint(
-            x: min(
-                max(anchorPoint.x - panelSize.width / 2, visibleFrame.minX),
-                visibleFrame.maxX - panelSize.width
-            ),
-            y: visibleFrame.minY + margin
-        )
     }
 
     private func screenContainingPointer() -> NSScreen? {

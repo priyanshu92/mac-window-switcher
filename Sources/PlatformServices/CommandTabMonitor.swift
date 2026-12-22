@@ -1,12 +1,144 @@
 import CoreGraphics
 import Foundation
 
-public enum CommandTabGesture: Sendable {
+public enum CommandTabGesture: Equatable, Sendable {
     case cycleBackward
     case cycleForward
     case cancel
     case commit
     case quitSelected
+}
+
+public struct CommandTabKeyDecision: Equatable, Sendable {
+    public let gesture: CommandTabGesture?
+    public let suppressEvent: Bool
+
+    public init(gesture: CommandTabGesture?, suppressEvent: Bool) {
+        self.gesture = gesture
+        self.suppressEvent = suppressEvent
+    }
+}
+
+public struct CommandTabGestureStateMachine: Sendable {
+    public private(set) var gestureIsActive = false
+    public private(set) var menuSessionActive = false
+    private var suppressedKeyCodes: Set<Int64> = []
+
+    public init() {}
+
+    public mutating func setMenuSessionActive(_ active: Bool) {
+        menuSessionActive = active
+        if !active && !gestureIsActive {
+            suppressedKeyCodes.removeAll()
+        }
+    }
+
+    public mutating func reset() {
+        gestureIsActive = false
+        menuSessionActive = false
+        suppressedKeyCodes.removeAll()
+    }
+
+    public mutating func handleTapDisabled(commandStillPressed: Bool) -> CommandTabGesture? {
+        suppressedKeyCodes.removeAll()
+        if gestureIsActive && !commandStillPressed {
+            gestureIsActive = false
+            return .cancel
+        }
+        return nil
+    }
+
+    public mutating func handleKeyUp(keyCode: Int64) -> Bool {
+        suppressedKeyCodes.remove(keyCode) != nil
+    }
+
+    public mutating func handleFlagsChanged(commandPressed: Bool) -> CommandTabGesture? {
+        if gestureIsActive && !commandPressed {
+            gestureIsActive = false
+            return .commit
+        }
+        return nil
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: Int64,
+        commandPressed: Bool,
+        shiftPressed: Bool
+    ) -> CommandTabKeyDecision {
+        if keyCode == 48 && commandPressed {
+            gestureIsActive = true
+            menuSessionActive = false
+            suppressedKeyCodes.insert(keyCode)
+            return CommandTabKeyDecision(
+                gesture: shiftPressed ? .cycleBackward : .cycleForward,
+                suppressEvent: true
+            )
+        }
+
+        if gestureIsActive {
+            // Reconcile lost Command-up events (e.g. if the tap was temporarily disabled):
+            // never treat unmodified keys like plain Q as Command-Tab actions.
+            if !commandPressed {
+                gestureIsActive = false
+                suppressedKeyCodes.removeAll()
+                return CommandTabKeyDecision(gesture: .cancel, suppressEvent: false)
+            }
+
+            let gesture: CommandTabGesture?
+            switch keyCode {
+            case 53:
+                gestureIsActive = false
+                gesture = .cancel
+            case 12:
+                gesture = .quitSelected
+            case 36, 76:
+                gestureIsActive = false
+                gesture = .commit
+            case 123:
+                gesture = .cycleBackward
+            case 124:
+                gesture = .cycleForward
+            default:
+                gesture = nil
+            }
+
+            guard let gesture else {
+                return CommandTabKeyDecision(gesture: nil, suppressEvent: false)
+            }
+            suppressedKeyCodes.insert(keyCode)
+            return CommandTabKeyDecision(gesture: gesture, suppressEvent: true)
+        }
+
+        if menuSessionActive {
+            let gesture: CommandTabGesture?
+            switch keyCode {
+            case 53:
+                menuSessionActive = false
+                gesture = .cancel
+            case 36, 76:
+                menuSessionActive = false
+                gesture = .commit
+            case 48:
+                gesture = shiftPressed ? .cycleBackward : .cycleForward
+            case 123:
+                gesture = .cycleBackward
+            case 124:
+                gesture = .cycleForward
+            case 12 where commandPressed:
+                gesture = .quitSelected
+            default:
+                gesture = nil
+            }
+
+            guard let gesture else {
+                return CommandTabKeyDecision(gesture: nil, suppressEvent: false)
+            }
+            suppressedKeyCodes.insert(keyCode)
+            return CommandTabKeyDecision(gesture: gesture, suppressEvent: true)
+        }
+
+        return CommandTabKeyDecision(gesture: nil, suppressEvent: false)
+    }
 }
 
 private final class CommandTabTapState: @unchecked Sendable {
@@ -15,9 +147,7 @@ private final class CommandTabTapState: @unchecked Sendable {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var runLoop: CFRunLoop?
-    private var gestureIsActive = false
-    private var menuSessionActive = false
-    private var suppressedKeyCodes: Set<Int64> = []
+    private var stateMachine = CommandTabGestureStateMachine()
 
     var isRunning: Bool {
         lock.lock()
@@ -33,10 +163,7 @@ private final class CommandTabTapState: @unchecked Sendable {
 
     func setMenuSessionActive(_ active: Bool) {
         lock.lock()
-        menuSessionActive = active
-        if !active && !gestureIsActive {
-            suppressedKeyCodes.removeAll()
-        }
+        stateMachine.setMenuSessionActive(active)
         lock.unlock()
     }
 
@@ -62,9 +189,7 @@ private final class CommandTabTapState: @unchecked Sendable {
         eventTap = nil
         runLoopSource = nil
         runLoop = nil
-        gestureIsActive = false
-        menuSessionActive = false
-        suppressedKeyCodes.removeAll()
+        stateMachine.reset()
         lock.unlock()
         return (tap, currentRunLoop)
     }
@@ -74,11 +199,20 @@ private final class CommandTabTapState: @unchecked Sendable {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let commandStillPressed = CGEventSource.flagsState(.combinedSessionState)
+                .contains(.maskCommand)
             lock.lock()
             let tap = eventTap
+            let gesture = stateMachine.handleTapDisabled(
+                commandStillPressed: commandStillPressed
+            )
+            let callback = handler
             lock.unlock()
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            if let gesture {
+                callback?(gesture)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -86,21 +220,20 @@ private final class CommandTabTapState: @unchecked Sendable {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
         lock.lock()
-        if type == .keyUp, suppressedKeyCodes.remove(keyCode) != nil {
+        if type == .keyUp {
+            let shouldSuppress = stateMachine.handleKeyUp(keyCode: keyCode)
             lock.unlock()
-            return nil
+            return shouldSuppress ? nil : Unmanaged.passUnretained(event)
         }
 
         if type == .flagsChanged {
-            var gestureToDeliver: CommandTabGesture?
-            if gestureIsActive, !event.flags.contains(.maskCommand) {
-                gestureIsActive = false
-                gestureToDeliver = .commit
-            }
+            let gesture = stateMachine.handleFlagsChanged(
+                commandPressed: event.flags.contains(.maskCommand)
+            )
             let callback = handler
             lock.unlock()
-            if let gestureToDeliver {
-                callback?(gestureToDeliver)
+            if let gesture {
+                callback?(gesture)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -110,85 +243,18 @@ private final class CommandTabTapState: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        if keyCode == 48, event.flags.contains(.maskCommand) {
-            gestureIsActive = true
-            menuSessionActive = false
-            suppressedKeyCodes.insert(keyCode)
-            let gesture: CommandTabGesture = event.flags.contains(.maskShift)
-                ? .cycleBackward
-                : .cycleForward
-            let callback = handler
-            lock.unlock()
-            callback?(gesture)
-            return nil
-        }
-
-        if gestureIsActive {
-            let gesture: CommandTabGesture?
-            switch keyCode {
-            case 53:
-                gestureIsActive = false
-                gesture = .cancel
-            case 12:
-                gesture = .quitSelected
-            case 36, 76:
-                gestureIsActive = false
-                gesture = .commit
-            case 123:
-                gesture = .cycleBackward
-            case 124:
-                gesture = .cycleForward
-            default:
-                gesture = nil
-            }
-
-            guard let gesture else {
-                lock.unlock()
-                return Unmanaged.passUnretained(event)
-            }
-            suppressedKeyCodes.insert(keyCode)
-            let callback = handler
-            lock.unlock()
-            callback?(gesture)
-            return nil
-        }
-
-        if menuSessionActive {
-            let gesture: CommandTabGesture?
-            switch keyCode {
-            case 53:
-                menuSessionActive = false
-                gesture = .cancel
-            case 36, 76:
-                menuSessionActive = false
-                gesture = .commit
-            case 48:
-                gesture = event.flags.contains(.maskShift)
-                    ? .cycleBackward
-                    : .cycleForward
-            case 123:
-                gesture = .cycleBackward
-            case 124:
-                gesture = .cycleForward
-            case 12 where event.flags.contains(.maskCommand):
-                gesture = .quitSelected
-            default:
-                gesture = nil
-            }
-
-            guard let gesture else {
-                lock.unlock()
-                return Unmanaged.passUnretained(event)
-            }
-            suppressedKeyCodes.insert(keyCode)
-            let callback = handler
-            lock.unlock()
-            callback?(gesture)
-            return nil
-        }
-
+        let decision = stateMachine.handleKeyDown(
+            keyCode: keyCode,
+            commandPressed: event.flags.contains(.maskCommand),
+            shiftPressed: event.flags.contains(.maskShift)
+        )
+        let callback = handler
         lock.unlock()
-        return Unmanaged.passUnretained(event)
+
+        if let gesture = decision.gesture {
+            callback?(gesture)
+        }
+        return decision.suppressEvent ? nil : Unmanaged.passUnretained(event)
     }
 }
 
