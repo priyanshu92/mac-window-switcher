@@ -3,18 +3,21 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import os
 
 public struct DockApplicationTarget: Equatable, Sendable {
     public let bundleURL: URL
-    public let iconFrame: CGRect?
+    public internal(set) var iconFrame: CGRect?
+    public let processIdentifier: pid_t?
 
-    public init(bundleURL: URL, iconFrame: CGRect? = nil) {
+    public init(bundleURL: URL, iconFrame: CGRect? = nil, processIdentifier: pid_t? = nil) {
         self.bundleURL = bundleURL
         self.iconFrame = iconFrame
+        self.processIdentifier = processIdentifier
     }
 
     public static func == (lhs: DockApplicationTarget, rhs: DockApplicationTarget) -> Bool {
-        lhs.bundleURL == rhs.bundleURL
+        lhs.bundleURL == rhs.bundleURL && lhs.processIdentifier == rhs.processIdentifier
     }
 }
 
@@ -73,7 +76,7 @@ private final class DockTapState: @unchecked Sendable {
     private var cgScreenGeometries: [DockScreenGeometry] = []
     private var primaryScreenHeight: CGFloat?
     private var previewPanelFrameCG: CGRect?
-    private var dockProcessIdentifier: pid_t?
+    private var dock: DockAccessibilityResolver?
     private var configuredDockEdge: DockEdge?
     private var nextPrimaryPressID: UInt64 = 0
     private var pendingPrimaryPress: PendingDockPrimaryPress?
@@ -108,10 +111,10 @@ private final class DockTapState: @unchecked Sendable {
         )
     }
 
-    var cachedDockProcessIdentifier: pid_t? {
+    var cachedDock: DockAccessibilityResolver? {
         lock.lock()
         defer { lock.unlock() }
-        return dockProcessIdentifier
+        return dock
     }
 
     func setHandler(_ handler: (@Sendable (DockInteractionEvent) -> Void)?) {
@@ -209,7 +212,9 @@ private final class DockTapState: @unchecked Sendable {
 
     func updateDockProcessIdentifier(_ processIdentifier: pid_t?) {
         lock.lock()
-        dockProcessIdentifier = processIdentifier
+        // A launch or exit can change which process owns a tile even if Dock did not
+        // restart. An in-flight lookup must not populate the new resolver's cache.
+        dock = processIdentifier.map(DockAccessibilityResolver.init)
         lock.unlock()
     }
 
@@ -244,6 +249,7 @@ private final class DockTapState: @unchecked Sendable {
         contextMenuSeenOpen = false
         previewPanelFrameCG = nil
         pendingPrimaryPress = nil
+        dock = nil
         lock.unlock()
         if let timer {
             CFRunLoopTimerInvalidate(timer)
@@ -355,7 +361,7 @@ private final class DockTapState: @unchecked Sendable {
         let primaryHeight = primaryScreenHeight
         let panelFrameCG = previewPanelFrameCG
         let fallbackEdge = configuredDockEdge
-        let dockPID = dockProcessIdentifier
+        let dock = self.dock
         let callback = handler
         let staleCallback = staleDockHandler
         let menuInteractionCallback = menuInteractionHandler
@@ -383,7 +389,7 @@ private final class DockTapState: @unchecked Sendable {
         // Never query Accessibility until Dock is running and the click falls inside
         // the Dock's edge strip. Querying Dock directly avoids IPC to foreign apps.
         guard
-            let dockPID,
+            let dock,
             geometries.isEmpty
                 || DockEdgeFilter.isNearDock(
                     point: event.location,
@@ -402,36 +408,21 @@ private final class DockTapState: @unchecked Sendable {
             fallbackEdge: fallbackEdge
         )
         let screenFrame = geometries.first(where: { $0.frame.contains(event.location) })?.frame
-        let rawTarget: DockApplicationTarget
+        var target: DockApplicationTarget
         let hitElementBox: DockAXElementBox
-        switch DockAccessibilityResolver.applicationTarget(
+        switch dock.applicationTarget(
             at: hitPoint,
-            dockProcessIdentifier: dockPID,
-            screenFrameCG: screenFrame
+            screenFrameCG: screenFrame,
+            canRefreshTiles: false
         ) {
         case let .target(found, elementBox):
-            rawTarget = found
+            target = found
             hitElementBox = elementBox
         case .none:
             return Unmanaged.passUnretained(event)
         case .staleDockProcess:
             staleCallback?()
             return Unmanaged.passUnretained(event)
-        }
-
-        let target: DockApplicationTarget
-        if let cgFrame = rawTarget.iconFrame, let primaryHeight {
-            target = DockApplicationTarget(
-                bundleURL: rawTarget.bundleURL,
-                iconFrame: CGRect(
-                    x: cgFrame.origin.x,
-                    y: primaryHeight - cgFrame.maxY,
-                    width: cgFrame.width,
-                    height: cgFrame.height
-                )
-            )
-        } else {
-            target = rawTarget
         }
 
         let flags = event.flags
@@ -444,6 +435,14 @@ private final class DockTapState: @unchecked Sendable {
             shiftPressed: flags.contains(.maskShift)
         ) {
         case .handlePrimaryClick:
+            // Never consume a click we cannot route to a specific running instance.
+            guard target.processIdentifier != nil, cachedDock === dock else {
+                callback?(.hover(nil))
+                return Unmanaged.passUnretained(event)
+            }
+            if let cgFrame = target.iconFrame, let primaryHeight {
+                target.iconFrame?.origin.y = primaryHeight - cgFrame.maxY
+            }
             // Defer click commit until leftMouseUp while scheduling a 350ms
             // hold timer on the tap run loop so stationary press-and-hold and
             // icon dragging hand off smoothly to the native Dock.
@@ -554,7 +553,21 @@ private func dockEventCallback(
     sharedDockTapState.handleEvent(proxy: proxy, type: type, event: event)
 }
 
-private enum DockAccessibilityResolver {
+private final class DockAccessibilityResolver: Sendable {
+    let processIdentifier: pid_t
+
+    // Once published, the AX handles are only compared for identity, never queried.
+    private struct Tiles: @unchecked Sendable {
+        let elements: [AXUIElement]
+        let targets: [DockApplicationTarget?]
+    }
+
+    private let cachedTiles = OSAllocatedUnfairLock<Tiles?>(initialState: nil)
+
+    init(processIdentifier: pid_t) {
+        self.processIdentifier = processIdentifier
+    }
+
     // Dock app icons expose the AXApplicationDockItem subrole and an AXURL
     // pointing to the application bundle:
     // https://developer.apple.com/documentation/applicationservices/1462077-axuielementcopyelementatposition
@@ -566,18 +579,19 @@ private enum DockAccessibilityResolver {
         kAXURLAttribute,
         kAXPositionAttribute,
         kAXSizeAttribute,
+        kAXParentAttribute,
     ]
 
-    static func applicationTarget(
+    func applicationTarget(
         at point: CGPoint,
-        dockProcessIdentifier: pid_t,
-        screenFrameCG: CGRect?
+        screenFrameCG: CGRect?,
+        canRefreshTiles: Bool
     ) -> DockHitTestResult {
         // Hit-test the Dock process directly instead of the system-wide AX element.
         // That guarantees clicks near screen edges never send AX IPC to launching
         // or hung third-party apps, and returns in microseconds when not over Dock.
-        let dockElement = AXUIElementCreateApplication(dockProcessIdentifier)
-        AXUIElementSetMessagingTimeout(dockElement, messagingTimeoutSeconds)
+        let dockElement = AXUIElementCreateApplication(processIdentifier)
+        AXUIElementSetMessagingTimeout(dockElement, Self.messagingTimeoutSeconds)
         var hitElement: AXUIElement?
         let error = AXUIElementCopyElementAtPosition(
             dockElement,
@@ -595,23 +609,71 @@ private enum DockAccessibilityResolver {
         var candidate: AXUIElement? = hitElement
         for _ in 0..<6 {
             guard let element = candidate else { break }
-            AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
-            switch inspectDockElement(element, screenFrameCG: screenFrameCG) {
-            case let .found(target):
-                return .target(target, DockAXElementBox(element: element))
+            AXUIElementSetMessagingTimeout(element, Self.messagingTimeoutSeconds)
+            switch Self.inspectDockElement(element, screenFrameCG: screenFrameCG) {
+            case let .found(hit, parent):
+                let box = DockAXElementBox(element: element)
+                guard let parent,
+                      var target = target(for: element, in: parent, canRefresh: canRefreshTiles),
+                      target.bundleURL.path == hit.bundleURL.path else {
+                    // Keep the element for native context menu tracking.
+                    return .target(hit, box)
+                }
+                target.iconFrame = hit.iconFrame
+                return .target(target, box)
             case .insideMenu:
                 return .none
             case .continueWalking:
                 break
             }
 
-            candidate = copyAttribute(
+            candidate = Self.copyAttribute(
                 element,
                 attribute: kAXParentAttribute as CFString,
                 as: AXUIElement.self
             )
         }
         return .none
+    }
+
+    private func target(
+        for element: AXUIElement,
+        in parent: AXUIElement,
+        canRefresh: Bool
+    ) -> DockApplicationTarget? {
+        AXUIElementSetMessagingTimeout(parent, Self.messagingTimeoutSeconds)
+        guard
+            let items = Self.copyAttribute(
+                parent, attribute: kAXChildrenAttribute as CFString, as: [AXUIElement].self
+            ),
+            let index = items.firstIndex(of: element)
+        else { return nil }
+
+        if let tiles = cachedTiles.withLock({ $0 }), tiles.elements == items {
+            return tiles.targets[index]
+        }
+
+        // Only the background hover probe may enumerate siblings. A cold or changed
+        // Dock must not block the event tap with one AX round trip per item.
+        guard canRefresh else { return nil }
+        var icons: [URL?] = []
+        let attributes = [kAXSubroleAttribute, kAXURLAttribute] as CFArray
+        for item in items {
+            AXUIElementSetMessagingTimeout(item, Self.messagingTimeoutSeconds)
+            var raw: CFArray?
+            guard
+                AXUIElementCopyMultipleAttributeValues(
+                    item, attributes, AXCopyMultipleAttributeOptions(rawValue: 0), &raw
+                ) == .success,
+                let values = raw as? [AnyObject], values.count == 2
+            else { return nil }
+            let isApp = values[0] as? String == Self.applicationDockItemSubrole
+            icons.append(isApp ? (values[1] as? URL)?.standardizedFileURL : nil)
+        }
+        let targets = DockApplications.current().targets(for: icons)
+        let tiles = Tiles(elements: items, targets: targets)
+        cachedTiles.withLock { $0 = tiles }
+        return targets[index]
     }
 
     static func dockMenuPresence(
@@ -704,7 +766,7 @@ private enum DockAccessibilityResolver {
     }
 
     private enum ElementInspection {
-        case found(DockApplicationTarget)
+        case found(DockApplicationTarget, AXUIElement?)
         case insideMenu
         case continueWalking
     }
@@ -722,7 +784,7 @@ private enum DockAccessibilityResolver {
                 &rawValues
             ) == .success,
             let values = rawValues as? [AnyObject],
-            values.count == 5
+            values.count == batchedItemAttributes.count
         else {
             return .continueWalking
         }
@@ -767,12 +829,8 @@ private enum DockAccessibilityResolver {
             return .insideMenu
         }
 
-        return .found(
-            DockApplicationTarget(
-                bundleURL: bundleURL.standardizedFileURL,
-                iconFrame: iconFrame
-            )
-        )
+        let parent = CFGetTypeID(values[5]) == AXUIElementGetTypeID() ? (values[5] as! AXUIElement) : nil
+        return .found(DockApplicationTarget(bundleURL: bundleURL.standardizedFileURL, iconFrame: iconFrame), parent)
     }
 
     private static func copyAttribute<T>(
@@ -1029,10 +1087,10 @@ public final class DockInteractionMonitor {
             return
         }
 
-        if sharedDockTapState.cachedDockProcessIdentifier == nil {
+        if sharedDockTapState.cachedDock == nil {
             refreshDockProcessIdentifier()
         }
-        guard sharedDockTapState.cachedDockProcessIdentifier != nil else {
+        guard sharedDockTapState.cachedDock != nil else {
             cancelHoverProbing()
             emitHoverIfChanged(nil)
             return
@@ -1059,7 +1117,7 @@ public final class DockInteractionMonitor {
         delayNanoseconds: UInt64,
         bypassOpenGracePeriod: Bool
     ) {
-        guard let dockPID = sharedDockTapState.cachedDockProcessIdentifier else { return }
+        guard let dockPID = sharedDockTapState.cachedDock?.processIdentifier else { return }
         if bypassOpenGracePeriod {
             menuProbeTask?.cancel()
             menuProbeTask = nil
@@ -1140,7 +1198,7 @@ public final class DockInteractionMonitor {
 
         guard
             let cgPoint = pendingHoverCGPoint,
-            let dockPID = sharedDockTapState.cachedDockProcessIdentifier
+            let dock = sharedDockTapState.cachedDock
         else {
             return
         }
@@ -1165,10 +1223,10 @@ public final class DockInteractionMonitor {
 
         hoverResolutionTask = Task { @MainActor [weak self] in
             let hitResult = await Task.detached(priority: .userInitiated) {
-                DockAccessibilityResolver.applicationTarget(
+                dock.applicationTarget(
                     at: hitPoint,
-                    dockProcessIdentifier: dockPID,
-                    screenFrameCG: screenFrameCG
+                    screenFrameCG: screenFrameCG,
+                    canRefreshTiles: true
                 )
             }.value
 
@@ -1192,17 +1250,15 @@ public final class DockInteractionMonitor {
                 self.emitHoverIfChanged(nil)
             case .none:
                 self.emitHoverIfChanged(nil)
-            case let .target(resolved, _):
-                let targetWithAppKitFrame: DockApplicationTarget
-                if let cgFrame = resolved.iconFrame, let primaryHeight {
-                    targetWithAppKitFrame = DockApplicationTarget(
-                        bundleURL: resolved.bundleURL,
-                        iconFrame: Self.toAppKitRect(cgFrame, primaryScreenHeight: primaryHeight)
-                    )
+            case .target(var target, _):
+                if target.processIdentifier != nil, sharedDockTapState.cachedDock === dock {
+                    if let cgFrame = target.iconFrame, let primaryHeight {
+                        target.iconFrame = Self.toAppKitRect(cgFrame, primaryScreenHeight: primaryHeight)
+                    }
+                    self.emitHoverIfChanged(target)
                 } else {
-                    targetWithAppKitFrame = resolved
+                    self.emitHoverIfChanged(nil)
                 }
-                self.emitHoverIfChanged(targetWithAppKitFrame)
             }
 
             if self.pendingHoverCGPoint != nil {

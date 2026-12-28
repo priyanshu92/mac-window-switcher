@@ -268,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dockInteractionMonitor.resetHoverState()
 
         guard let application = runningApplication(for: target) else {
-            reopenApplication(at: target.bundleURL)
+            switcherController.dismissDockPreview()
             return
         }
 
@@ -281,7 +281,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             anchorPoint: anchorPoint
         ) {
         case .noWindows:
-            reopenApplication(at: target.bundleURL)
+            // Reopening a shared bundle URL can activate a different instance.
+            if let bundleID = application.bundleIdentifier,
+               NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).count > 1 {
+                application.activate(options: [])
+            } else {
+                reopenApplication(at: target.bundleURL)
+            }
         case .activatedWindow, .presentedWindows:
             break
         }
@@ -316,18 +322,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runningApplication(
         for target: DockApplicationTarget
     ) -> NSRunningApplication? {
-        let running = NSWorkspace.shared.runningApplications
-        let standardizedTarget = target.bundleURL.standardizedFileURL
-        // Fast path: avoid resolvingSymlinksInPath() filesystem syscalls when paths match directly.
-        if let directMatch = running.first(where: {
-            $0.bundleURL?.standardizedFileURL == standardizedTarget
-        }) {
-            return directMatch
-        }
-        let resolvedTarget = standardizedTarget.resolvingSymlinksInPath().standardizedFileURL
-        return running.first {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == resolvedTarget
-        }
+        guard
+            let pid = target.processIdentifier,
+            let application = NSRunningApplication(processIdentifier: pid),
+            !application.isTerminated,
+            let url = application.bundleURL?.standardizedFileURL,
+            url.path == target.bundleURL.path
+                || url.resolvingSymlinksInPath().path == target.bundleURL.resolvingSymlinksInPath().path
+        else { return nil }
+        return application
     }
 
     private func reopenApplication(at bundleURL: URL) {
