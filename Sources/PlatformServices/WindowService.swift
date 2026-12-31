@@ -4,6 +4,7 @@ import ApplicationServices
 import Combine
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 @MainActor
 public final class SwitchableWindow: Identifiable, ObservableObject {
@@ -89,6 +90,18 @@ private final class PreviewCaptureClockState: @unchecked Sendable {
     }
 }
 
+public struct CapturedWindowPeek: @unchecked Sendable {
+    public let image: CGImage
+    public let boundsCG: CGRect
+    public let isOnscreen: Bool
+
+    public init(image: CGImage, boundsCG: CGRect, isOnscreen: Bool) {
+        self.image = image
+        self.boundsCG = boundsCG
+        self.isOnscreen = isOnscreen
+    }
+}
+
 @MainActor
 public protocol WindowService: AnyObject {
     func activeWindowIdentifier() -> String?
@@ -118,6 +131,9 @@ public protocol WindowService: AnyObject {
         for windows: [SwitchableWindow],
         bestResolution: Bool
     ) async -> [CGWindowID: NSImage]
+    func captureFullResolutionPeekAsync(
+        for window: SwitchableWindow
+    ) async -> CapturedWindowPeek?
     @discardableResult
     func updateCachedPreview(
         _ image: NSImage,
@@ -151,6 +167,12 @@ public extension WindowService {
             refreshPreviews: refreshPreviews,
             previewRefreshLimit: previewRefreshLimit
         )
+    }
+
+    func captureFullResolutionPeekAsync(
+        for window: SwitchableWindow
+    ) async -> CapturedWindowPeek? {
+        nil
     }
 
     @discardableResult
@@ -1101,6 +1123,82 @@ public final class MacWindowService: WindowService {
             }
         }
         return images
+    }
+
+    public func captureFullResolutionPeekAsync(
+        for window: SwitchableWindow
+    ) async -> CapturedWindowPeek? {
+        guard
+            CGPreflightScreenCaptureAccess(),
+            let windowID = window.windowIdentifier
+        else {
+            return nil
+        }
+
+        let fallbackBounds = window.bounds
+        let fallbackOnscreen = window.isOnscreen && !window.isMinimized
+
+        return await Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return nil }
+
+            let liveInfo = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID)
+                as? [[String: Any]]
+            guard let info = liveInfo?.first else {
+                return nil
+            }
+
+            let liveBounds: CGRect
+            if
+                let rawBounds = info[kCGWindowBounds as String],
+                let parsed = CGRect(dictionaryRepresentation: rawBounds as! CFDictionary),
+                parsed.width >= 1,
+                parsed.height >= 1
+            {
+                liveBounds = parsed
+            } else {
+                liveBounds = fallbackBounds
+            }
+            let liveIsOnscreen = (info[kCGWindowIsOnscreen as String] as? Bool) ?? fallbackOnscreen
+
+            if let cgImage = CGWindowListCreateImage(
+                .null,
+                .optionIncludingWindow,
+                windowID,
+                [.boundsIgnoreFraming, .bestResolution]
+            ) {
+                return CapturedWindowPeek(
+                    image: cgImage,
+                    boundsCG: liveBounds,
+                    isOnscreen: liveIsOnscreen
+                )
+            }
+
+            if #available(macOS 14.0, *) {
+                guard !Task.isCancelled else { return nil }
+                if let content = try? await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: false
+                ), let scWindow = content.windows.first(where: { $0.windowID == windowID }) {
+                    let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+                    let config = SCStreamConfiguration()
+                    config.scalesToFit = true
+                    config.showsCursor = false
+                    config.ignoreShadowsSingleWindow = true
+                    if let cgImage = try? await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: config
+                    ) {
+                        return CapturedWindowPeek(
+                            image: cgImage,
+                            boundsCG: scWindow.frame.width > 0 ? scWindow.frame : liveBounds,
+                            isOnscreen: liveIsOnscreen
+                        )
+                    }
+                }
+            }
+
+            return nil
+        }.value
     }
 
     @discardableResult

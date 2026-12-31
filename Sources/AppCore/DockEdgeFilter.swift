@@ -198,45 +198,35 @@ public enum DockEdgeFilter {
     }
 }
 
+public struct DockPanelLayout: Equatable, Sendable {
+    public let origin: CGPoint
+    public let edge: DockEdge
+
+    public init(origin: CGPoint, edge: DockEdge) {
+        self.origin = origin
+        self.edge = edge
+    }
+}
+
 public enum DockPanelPlacement {
-    /// Computes the AppKit bottom-left origin for a Dock preview panel, keeping it
-    /// clear of both permanently visible and auto-hidden/magnified Dock icons and
-    /// clamped within `visibleFrame` even on negative-origin multi-monitor displays.
-    public static func origin(
+    /// Computes the AppKit bottom-left origin and resolved Dock edge for a Dock
+    /// preview panel, keeping it clear of both permanently visible and
+    /// auto-hidden/magnified Dock icons and clamped within `visibleFrame` even
+    /// on negative-origin multi-monitor displays.
+    public static func placement(
         panelSize: CGSize,
         iconFrame: CGRect?,
         anchorPoint: CGPoint,
         screenFrame: CGRect,
         visibleFrame: CGRect,
         margin: CGFloat = 12
-    ) -> CGPoint {
-        let bottomInset = visibleFrame.minY - screenFrame.minY
-        let leftInset = visibleFrame.minX - screenFrame.minX
-        let rightInset = screenFrame.maxX - visibleFrame.maxX
-        let largestInset = max(bottomInset, leftInset, rightInset)
-
-        let edge: DockEdge
-        if largestInset >= DockEdgeFilter.minimumVisibleDockInset {
-            if leftInset == largestInset {
-                edge = .left
-            } else if rightInset == largestInset {
-                edge = .right
-            } else {
-                edge = .bottom
-            }
-        } else {
-            let refPoint = iconFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? anchorPoint
-            let distBottom = abs(refPoint.y - screenFrame.minY)
-            let distLeft = abs(refPoint.x - screenFrame.minX)
-            let distRight = abs(screenFrame.maxX - refPoint.x)
-            if distLeft < distBottom && distLeft < distRight {
-                edge = .left
-            } else if distRight < distBottom && distRight < distLeft {
-                edge = .right
-            } else {
-                edge = .bottom
-            }
-        }
+    ) -> DockPanelLayout {
+        let edge = resolvedEdge(
+            iconFrame: iconFrame,
+            anchorPoint: anchorPoint,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame
+        )
 
         let centerX = iconFrame?.midX ?? anchorPoint.x
         let centerY = iconFrame?.midY ?? anchorPoint.y
@@ -246,6 +236,7 @@ public enum DockPanelPlacement {
             return Swift.min(Swift.max(value, lower), upper)
         }
 
+        let origin: CGPoint
         switch edge {
         case .left:
             let baseX = Swift.max(visibleFrame.minX, iconFrame?.maxX ?? visibleFrame.minX)
@@ -259,7 +250,7 @@ public enum DockPanelPlacement {
                 min: visibleFrame.minY,
                 max: visibleFrame.maxY - panelSize.height
             )
-            return CGPoint(x: x, y: y)
+            origin = CGPoint(x: x, y: y)
 
         case .right:
             let baseMaxX = Swift.min(visibleFrame.maxX, iconFrame?.minX ?? visibleFrame.maxX)
@@ -273,7 +264,7 @@ public enum DockPanelPlacement {
                 min: visibleFrame.minY,
                 max: visibleFrame.maxY - panelSize.height
             )
-            return CGPoint(x: x, y: y)
+            origin = CGPoint(x: x, y: y)
 
         case .bottom:
             let baseY = Swift.max(visibleFrame.minY, iconFrame?.maxY ?? visibleFrame.minY)
@@ -287,7 +278,152 @@ public enum DockPanelPlacement {
                 min: visibleFrame.minY,
                 max: visibleFrame.maxY - panelSize.height
             )
-            return CGPoint(x: x, y: y)
+            origin = CGPoint(x: x, y: y)
         }
+        return DockPanelLayout(origin: origin, edge: edge)
+    }
+
+    /// Computes Dock preview panel placement accounting for the panel's
+    /// transparent shadow padding and magnified AX tile overhang so the visible
+    /// card sits snugly above the Dock edge and covers macOS Dock's redundant
+    /// app-name tooltip without overlapping the Dock icons.
+    public static func previewPlacement(
+        panelSize: CGSize,
+        shadowPadding: CGFloat,
+        iconFrame: CGRect?,
+        anchorPoint: CGPoint,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        visibleEdgeGap: CGFloat = 2
+    ) -> DockPanelLayout {
+        let edge = resolvedEdge(
+            iconFrame: iconFrame,
+            anchorPoint: anchorPoint,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame
+        )
+        let centerX = iconFrame?.midX ?? anchorPoint.x
+        let centerY = iconFrame?.midY ?? anchorPoint.y
+
+        func clamp(_ value: CGFloat, min lower: CGFloat, max upper: CGFloat) -> CGFloat {
+            guard upper >= lower else { return lower }
+            return Swift.min(Swift.max(value, lower), upper)
+        }
+
+        // Magnified macOS Dock AX tiles include ~8-15pt of transparent clearance
+        // above the visual icon artwork (for example, tilesize=48 magnified to
+        // largesize=69 reports ~87pt AX height for a ~72pt visual Dock shelf).
+        let baselineTileExtent: CGFloat = 68
+        let maximumOverhang: CGFloat = 10
+
+        let origin: CGPoint
+        switch edge {
+        case .bottom:
+            let overhang = iconFrame.map {
+                Swift.min(maximumOverhang, Swift.max(0, ($0.height - baselineTileExtent) * 0.5))
+            } ?? 0
+            let iconVisualTop = iconFrame.map { $0.maxY - overhang } ?? visibleFrame.minY
+            let visibleCardBottom = Swift.max(visibleFrame.minY, iconVisualTop) + visibleEdgeGap
+            let x = clamp(
+                centerX - panelSize.width / 2,
+                min: visibleFrame.minX,
+                max: visibleFrame.maxX - panelSize.width
+            )
+            let y = clamp(
+                visibleCardBottom - shadowPadding,
+                min: screenFrame.minY,
+                max: visibleFrame.maxY - panelSize.height
+            )
+            origin = CGPoint(x: x, y: y)
+
+        case .left:
+            let overhang = iconFrame.map {
+                Swift.min(maximumOverhang, Swift.max(0, ($0.width - baselineTileExtent) * 0.5))
+            } ?? 0
+            let iconVisualRight = iconFrame.map { $0.maxX - overhang } ?? visibleFrame.minX
+            let visibleCardLeft = Swift.max(visibleFrame.minX, iconVisualRight) + visibleEdgeGap
+            let x = clamp(
+                visibleCardLeft - shadowPadding,
+                min: screenFrame.minX,
+                max: visibleFrame.maxX - panelSize.width
+            )
+            let y = clamp(
+                centerY - panelSize.height / 2,
+                min: visibleFrame.minY,
+                max: visibleFrame.maxY - panelSize.height
+            )
+            origin = CGPoint(x: x, y: y)
+
+        case .right:
+            let overhang = iconFrame.map {
+                Swift.min(maximumOverhang, Swift.max(0, ($0.width - baselineTileExtent) * 0.5))
+            } ?? 0
+            let iconVisualLeft = iconFrame.map { $0.minX + overhang } ?? visibleFrame.maxX
+            let visibleCardRight = Swift.min(visibleFrame.maxX, iconVisualLeft) - visibleEdgeGap
+            let x = clamp(
+                visibleCardRight - panelSize.width + shadowPadding,
+                min: visibleFrame.minX,
+                max: screenFrame.maxX - panelSize.width
+            )
+            let y = clamp(
+                centerY - panelSize.height / 2,
+                min: visibleFrame.minY,
+                max: visibleFrame.maxY - panelSize.height
+            )
+            origin = CGPoint(x: x, y: y)
+        }
+        return DockPanelLayout(origin: origin, edge: edge)
+    }
+
+    private static func resolvedEdge(
+        iconFrame: CGRect?,
+        anchorPoint: CGPoint,
+        screenFrame: CGRect,
+        visibleFrame: CGRect
+    ) -> DockEdge {
+        let bottomInset = visibleFrame.minY - screenFrame.minY
+        let leftInset = visibleFrame.minX - screenFrame.minX
+        let rightInset = screenFrame.maxX - visibleFrame.maxX
+        let largestInset = max(bottomInset, leftInset, rightInset)
+
+        if largestInset >= DockEdgeFilter.minimumVisibleDockInset {
+            if leftInset == largestInset {
+                return .left
+            } else if rightInset == largestInset {
+                return .right
+            } else {
+                return .bottom
+            }
+        }
+
+        let refPoint = iconFrame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? anchorPoint
+        let distBottom = abs(refPoint.y - screenFrame.minY)
+        let distLeft = abs(refPoint.x - screenFrame.minX)
+        let distRight = abs(screenFrame.maxX - refPoint.x)
+        if distLeft < distBottom && distLeft < distRight {
+            return .left
+        } else if distRight < distBottom && distRight < distLeft {
+            return .right
+        } else {
+            return .bottom
+        }
+    }
+
+    public static func origin(
+        panelSize: CGSize,
+        iconFrame: CGRect?,
+        anchorPoint: CGPoint,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        margin: CGFloat = 12
+    ) -> CGPoint {
+        placement(
+            panelSize: panelSize,
+            iconFrame: iconFrame,
+            anchorPoint: anchorPoint,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame,
+            margin: margin
+        ).origin
     }
 }

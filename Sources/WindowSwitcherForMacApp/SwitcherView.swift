@@ -7,7 +7,7 @@ import SwiftUI
 final class SwitcherViewModel: ObservableObject {
     @Published var windows: [SwitchableWindow] = []
     @Published var selectedIndex = 0
-    @Published var hoveredIndex: Int?
+    @Published var hoveredWindowID: String?
     @Published var showWindowTitles = true
     @Published var columnCount = 1
     @Published var cardWidth: CGFloat = 252
@@ -28,26 +28,45 @@ struct SwitcherView: View {
     @ObservedObject var model: SwitcherViewModel
     let liveStreamManager: LiveWindowStreamManager?
     let onSelect: (Int) -> Void
-    let onHover: (Int?) -> Void
+    let onHover: (String?) -> Void
     let onClose: (Int) -> Void
+
+    private var dockContainerBackground: Color {
+        if colorScheme == .dark {
+            return Color(red: 0.17, green: 0.17, blue: 0.19)
+        }
+        return Color(red: 0.95, green: 0.95, blue: 0.96)
+    }
 
     var body: some View {
         Group {
             if model.windows.isEmpty {
                 emptyState
             } else if model.isDockPreview {
-                Group {
-                    if model.needsHorizontalScroll {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                // GeometryReader accepts the animating panel bounds directly so
+                // expanding/contracting between icons keeps rounded corners and
+                // drop shadow intact without content overflowing the frame.
+                GeometryReader { _ in
+                    Group {
+                        if model.needsHorizontalScroll {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                dockRow
+                            }
+                        } else {
                             dockRow
+                                .frame(
+                                    maxWidth: .infinity,
+                                    maxHeight: .infinity,
+                                    alignment: .center
+                                )
                         }
-                    } else {
-                        dockRow
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(dockContainerBackground)
+                    .clipShape(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
                 }
-                .clipShape(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
                 .shadow(
                     color: .black.opacity(0.18),
                     radius: DockWindowPreviewLayout.shadowRadius,
@@ -135,7 +154,7 @@ struct SwitcherView: View {
         WindowCard(
             window: window,
             isSelected: index == model.selectedIndex,
-            isHovered: index == model.hoveredIndex,
+            isHovered: window.id == model.hoveredWindowID,
             cardWidth: cardWidth,
             previewHeight: model.previewHeight,
             showWindowTitle: model.showWindowTitles,
@@ -143,12 +162,15 @@ struct SwitcherView: View {
             showsCloseButton: model.showsCloseButtons,
             liveStreamManager: liveStreamManager,
             onHover: { hovering in
+                let previousHoveredID = model.hoveredWindowID
                 if hovering {
-                    model.hoveredIndex = index
-                } else if model.hoveredIndex == index {
-                    model.hoveredIndex = nil
+                    model.hoveredWindowID = window.id
+                } else if model.hoveredWindowID == window.id {
+                    model.hoveredWindowID = nil
                 }
-                onHover(hovering ? index : nil)
+                if model.hoveredWindowID != previousHoveredID {
+                    onHover(model.hoveredWindowID)
+                }
             },
             onClose: { onClose(index) }
         )

@@ -111,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeWindowObserver.stop()
         commandTabMonitor.stop()
         dockInteractionMonitor.stop()
+        switcherController?.cancel()
         liveStreamManager.stopAll()
     }
 
@@ -301,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, let self else { return }
             self.dockDismissTask = nil
             if !self.switcherController.isPointerInsideDockPanel() {
-                self.switcherController.dismissDockPreview()
+                self.switcherController.dismissDockPreview(animated: true)
             }
         }
     }

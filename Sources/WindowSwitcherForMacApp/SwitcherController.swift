@@ -21,6 +21,7 @@ final class SwitcherController {
     private let windowService: any WindowService
     private let settingsStore: SwitcherSettingsStore
     private let liveStreamManager: LiveWindowStreamManager
+    private let windowPeekController: WindowPeekOverlayController
     private let viewModel = SwitcherViewModel()
     private let panel: NSPanel
     private var hostingController: NSHostingController<SwitcherView>!
@@ -61,6 +62,11 @@ final class SwitcherController {
     private var dockProcessIdentifier: pid_t?
     private var dockIconFrame: CGRect?
     private var dockAnchorPoint: NSPoint?
+    private var dockTargetPanelFrame: NSRect?
+    private var dockLastEdge: DockEdge?
+    private var dockLastScreenID: CGDirectDisplayID?
+    private var panelAnimationGeneration: UInt64 = 0
+    private var isDismissingDockPreview = false
     private var suppressedDockWindowExpirations: [String: ContinuousClock.Instant] = [:]
     private var cachedGlobalWindows: [SwitchableWindow] = []
     private var cachedDockWindowsByProcess: [pid_t: [SwitchableWindow]] = [:]
@@ -81,6 +87,7 @@ final class SwitcherController {
         self.windowService = windowService
         self.settingsStore = settingsStore
         self.liveStreamManager = liveStreamManager
+        self.windowPeekController = WindowPeekOverlayController(windowService: windowService)
 
         panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 288, height: 306),
@@ -101,12 +108,17 @@ final class SwitcherController {
             onSelect: { [weak self] index in
                 self?.selectAndCommit(index)
             },
-            onHover: { _ in },
+            onHover: { [weak self] windowID in
+                self?.handleDockPreviewHover(windowID: windowID)
+            },
             onClose: { [weak self] index in
                 self?.closeDockWindow(at: index)
             }
         )
         hostingController = NSHostingController(rootView: view)
+        // We size and animate the panel frame explicitly; prevent SwiftUI from
+        // snapping window bounds during entrance and icon-switch animations.
+        hostingController.sizingOptions = []
         hostingController.view.wantsLayer = true
         hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
         hostingController.view.layer?.cornerRadius = 34
@@ -240,11 +252,11 @@ final class SwitcherController {
     }
 
     var isShowingAnyDockPreview: Bool {
-        panel.isVisible && dockProcessIdentifier != nil
+        panel.isVisible && dockProcessIdentifier != nil && !isDismissingDockPreview
     }
 
     var isShowingGlobalSwitcher: Bool {
-        (panel.isVisible && dockProcessIdentifier == nil)
+        (panel.isVisible && dockProcessIdentifier == nil && !isDismissingDockPreview)
             || isColdGlobalLoading
             || pendingProvisionalCommit
     }
@@ -279,6 +291,8 @@ final class SwitcherController {
             // Fast path: swap immediately to cached windows (with up-to-date live
             // snapshots) on MainActor with zero blocking IPC, then reconcile
             // window list changes asynchronously in the background.
+            let targetScreen = screenContainingPointer()
+            let transition = resolveDockTransition(for: targetScreen)
             prepareDockSession(
                 processIdentifier: processIdentifier,
                 iconFrame: iconFrame,
@@ -294,7 +308,7 @@ final class SwitcherController {
             )
             viewModel.windows = orderedCached
             viewModel.selectedIndex = -1
-            showPanel()
+            showPanel(dockTransition: transition)
             syncLiveStreams()
             loadWindowsAsync(preservingSelection: false)
             scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
@@ -326,11 +340,13 @@ final class SwitcherController {
                 // Hovered running app has zero open windows: dismiss whatever
                 // Dock preview was previously showing so stale cards don't linger.
                 if self.dockProcessIdentifier != nil {
-                    self.cancel()
+                    self.dismissDockPreview(animated: true)
                 }
                 return
             }
 
+            let targetScreen = self.screenContainingPointer()
+            let transition = self.resolveDockTransition(for: targetScreen)
             self.prepareDockSession(
                 processIdentifier: processIdentifier,
                 iconFrame: iconFrame,
@@ -341,7 +357,7 @@ final class SwitcherController {
             self.viewModel.showWindowTitles = settings.showWindowTitles
             self.applyDiscoveredWindows(discovered, selectedIdentifier: nil)
             self.viewModel.selectedIndex = -1
-            self.showPanel()
+            self.showPanel(dockTransition: transition)
             self.syncLiveStreams()
             self.scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
         }
@@ -376,6 +392,7 @@ final class SwitcherController {
         let resolvedAnchor = anchorPoint
             ?? iconFrame.map { NSPoint(x: $0.midX, y: $0.midY) }
             ?? NSEvent.mouseLocation
+        let transition = resolveDockTransition(for: screenContainingPointer())
         prepareDockSession(
             processIdentifier: processIdentifier,
             iconFrame: iconFrame,
@@ -400,37 +417,127 @@ final class SwitcherController {
             return .activatedWindow
         default:
             viewModel.selectedIndex = -1
-            showPanel()
+            showPanel(dockTransition: transition)
             syncLiveStreams()
             scheduleAsyncPreviewRefresh(bestResolution: false, onlyUncovered: true)
             return .presentedWindows
         }
     }
 
-    func dismissDockPreview() {
+    func dismissDockPreview(animated: Bool = false) {
         cancelPendingDockLoad()
         guard dockProcessIdentifier != nil else { return }
-        cancel()
+        guard animated, panel.isVisible else {
+            cancel()
+            return
+        }
+
+        sessionToken &+= 1
+        panelAnimationGeneration &+= 1
+        let expectedAnimGeneration = panelAnimationGeneration
+        stopLiveUpdates()
+        asyncRefreshTask?.cancel()
+        asyncRefreshTask = nil
+        asyncPreviewRefreshTask?.cancel()
+        asyncPreviewRefreshTask = nil
+        refreshInFlight = false
+        refreshPending = false
+        activeRefreshRequestID &+= 1
+        previewRefreshInFlight = false
+        previewRefreshPending = false
+        activePreviewRefreshRequestID &+= 1
+        selectedPreviewRefreshTask?.cancel()
+        selectedPreviewRefreshTask = nil
+        liveStreamStartTask?.cancel()
+        liveStreamStartTask = nil
+        liveStreamManager.stopAll()
+        windowPeekController.hide(animated: true)
+
+        dockProcessIdentifier = nil
+        dockIconFrame = nil
+        dockAnchorPoint = nil
+        dockTargetPanelFrame = nil
+        isDockWindowListProvisional = false
+        suppressedDockWindowExpirations.removeAll()
+        viewModel.hoveredWindowID = nil
+        isDismissingDockPreview = true
+
+        onDockPanelFrameChanged?(nil)
+        onDockPreviewVisibilityChanged?(false)
+
+        let endFrame = DockPreviewMotion.dismissalEndFrame(
+            currentFrame: panel.frame,
+            edge: dockLastEdge ?? .bottom,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        )
+        NSAnimationContext.runAnimationGroup(
+            { context in
+                context.duration = DockPreviewMotion.dismissalDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().setFrame(endFrame, display: true)
+                panel.animator().alphaValue = 0
+            },
+            completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard
+                        let self,
+                        self.panelAnimationGeneration == expectedAnimGeneration,
+                        self.isDismissingDockPreview
+                    else {
+                        return
+                    }
+                    self.isDismissingDockPreview = false
+                    self.dockLastEdge = nil
+                    self.dockLastScreenID = nil
+                    self.panel.orderOut(nil)
+                    self.resetPanelAlphaImmediately(1.0)
+                    self.viewModel.windows = []
+                    self.viewModel.needsVerticalScroll = false
+                    self.viewModel.needsHorizontalScroll = false
+                    self.viewModel.isDockPreview = false
+                    self.viewModel.showsCloseButtons = false
+                    self.hostingController.view.layer?.masksToBounds = true
+                    self.panel.hasShadow = true
+                }
+            }
+        )
     }
 
     func isShowingDockWindows(processIdentifier: pid_t) -> Bool {
-        panel.isVisible && dockProcessIdentifier == processIdentifier
+        panel.isVisible && dockProcessIdentifier == processIdentifier && !isDismissingDockPreview
     }
 
     func isPointerInsideDockPanel() -> Bool {
-        guard panel.isVisible, dockProcessIdentifier != nil else { return false }
-        return panel.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation)
+        guard panel.isVisible, dockProcessIdentifier != nil, !isDismissingDockPreview else {
+            return false
+        }
+        let pointer = NSEvent.mouseLocation
+        if panel.frame.insetBy(dx: -8, dy: -8).contains(pointer) {
+            return true
+        }
+        if let targetFrame = dockTargetPanelFrame, targetFrame.insetBy(dx: -8, dy: -8).contains(pointer) {
+            return true
+        }
+        return false
     }
 
     func cancel() {
         clearSession()
     }
 
-    private func clearSession(cancelPendingHover: Bool = true) {
+    private func clearSession(
+        cancelPendingHover: Bool = true,
+        hidePeek: Bool = true
+    ) {
         sessionToken &+= 1
+        panelAnimationGeneration &+= 1
+        isDismissingDockPreview = false
         stopLiveUpdates()
         if cancelPendingHover {
             cancelPendingDockLoad()
+        }
+        if hidePeek {
+            windowPeekController.hide(animated: false)
         }
         coldGlobalLoadTask?.cancel()
         coldGlobalLoadTask = nil
@@ -464,9 +571,10 @@ final class SwitcherController {
         }
         isLiveStreamingGlobal = false
         isDockWindowListProvisional = false
+        resetPanelAlphaImmediately(1.0)
         panel.orderOut(nil)
         viewModel.windows = []
-        viewModel.hoveredIndex = nil
+        viewModel.hoveredWindowID = nil
         viewModel.needsVerticalScroll = false
         viewModel.needsHorizontalScroll = false
         sessionScreen = nil
@@ -475,6 +583,9 @@ final class SwitcherController {
         dockProcessIdentifier = nil
         dockIconFrame = nil
         dockAnchorPoint = nil
+        dockTargetPanelFrame = nil
+        dockLastEdge = nil
+        dockLastScreenID = nil
         suppressedDockWindowExpirations.removeAll()
         viewModel.isDockPreview = false
         viewModel.showsCloseButtons = false
@@ -488,7 +599,7 @@ final class SwitcherController {
 
     private func cycle(by offset: Int) {
         cancelPendingDockLoad()
-        if dockProcessIdentifier != nil {
+        if dockProcessIdentifier != nil || isDismissingDockPreview {
             cancel()
         }
 
@@ -951,13 +1062,21 @@ final class SwitcherController {
             if nextWindows.map(\.id) != previousIDs {
                 viewModel.windows = nextWindows
             }
+            if
+                let hoveredID = viewModel.hoveredWindowID,
+                !nextWindows.contains(where: { $0.id == hoveredID })
+            {
+                viewModel.hoveredWindowID = nil
+                windowPeekController.hide(animated: true)
+            }
             updateSelection(selectedIdentifier: selectedIdentifier)
             if
                 panel.isVisible,
+                !isDismissingDockPreview,
                 nextWindows.map(\.id) != previousIDs
                     || nextWindows.map(\.bounds) != previousBounds
             {
-                sizeAndPositionPanel()
+                sizeAndPositionPanel(animated: true)
             }
             return
         }
@@ -1027,99 +1146,223 @@ final class SwitcherController {
         }
     }
 
-    private func showPanel() {
+    private func showPanel(
+        dockTransition: DockPreviewTransitionKind = .immediate
+    ) {
+        panelAnimationGeneration &+= 1
+        isDismissingDockPreview = false
+
+        if dockProcessIdentifier != nil {
+            guard let dockGeometry = computeDockPanelGeometry() else { return }
+            let targetFrame = dockGeometry.frame
+            let edge = dockGeometry.edge
+            dockTargetPanelFrame = targetFrame
+            dockLastEdge = edge
+            dockLastScreenID = dockGeometry.screenID
+
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            switch dockTransition {
+            case .enterFromDockEdge:
+                let startFrame = DockPreviewMotion.entranceStartFrame(
+                    targetFrame: targetFrame,
+                    edge: edge,
+                    reduceMotion: reduceMotion
+                )
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    panel.animator().setFrame(startFrame, display: false)
+                    panel.animator().alphaValue = 0
+                }
+                hostingController.view.layoutSubtreeIfNeeded()
+                panel.displayIfNeeded()
+                CATransaction.commit()
+
+                panel.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = DockPreviewMotion.entranceDuration
+                    context.timingFunction = CAMediaTimingFunction(
+                        controlPoints: 0.16, 1.0, 0.3, 1.0
+                    )
+                    panel.animator().setFrame(targetFrame, display: true)
+                    panel.animator().alphaValue = 1.0
+                }
+
+            case .slideToTarget:
+                hostingController.view.layoutSubtreeIfNeeded()
+                panel.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = reduceMotion ? 0 : DockPreviewMotion.slideDuration
+                    context.timingFunction = CAMediaTimingFunction(
+                        controlPoints: 0.22, 1.0, 0.36, 1.0
+                    )
+                    panel.animator().setFrame(targetFrame, display: true)
+                    panel.animator().alphaValue = 1.0
+                }
+
+            case .immediate:
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    panel.animator().setFrame(targetFrame, display: false)
+                    panel.animator().alphaValue = 1.0
+                }
+                hostingController.view.layoutSubtreeIfNeeded()
+                panel.displayIfNeeded()
+                CATransaction.commit()
+                panel.orderFrontRegardless()
+            }
+
+            onDockPanelFrameChanged?(visibleDockCardFrame(for: targetFrame))
+            onDockPreviewVisibilityChanged?(true)
+            startLiveUpdates()
+            return
+        }
+
+        resetPanelAlphaImmediately(1.0)
         sizeAndPositionPanel()
         panel.orderFrontRegardless()
-        if dockProcessIdentifier != nil {
-            onDockPreviewVisibilityChanged?(true)
-        }
         startLiveUpdates()
     }
 
-    private func sizeAndPositionPanel(animated: Bool = false) {
+    private func resolveDockTransition(
+        for targetScreen: NSScreen?
+    ) -> DockPreviewTransitionKind {
+        let targetScreenID = targetScreen.flatMap(displayID(for:))
+        let sameScreen = dockLastScreenID != nil && dockLastScreenID == targetScreenID
+        return DockPreviewMotion.transitionKind(
+            wasDockPreviewVisible: panel.isVisible && dockProcessIdentifier != nil,
+            isDismissing: isDismissingDockPreview,
+            sameScreen: sameScreen,
+            currentAlpha: panel.alphaValue
+        )
+    }
+
+    private func resetPanelAlphaImmediately(_ alpha: CGFloat) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            panel.animator().alphaValue = alpha
+        }
+    }
+
+    private func computeDockPanelGeometry() -> (
+        frame: NSRect,
+        edge: DockEdge,
+        screenID: CGDirectDisplayID?
+    )? {
         let screen = sessionScreen ?? screenContainingPointer()
-        guard let visibleFrame = screen?.visibleFrame else { return }
+        guard let visibleFrame = screen?.visibleFrame else { return nil }
 
-        let panelPadding = dockProcessIdentifier == nil
-            ? Self.panelPadding
-            : DockWindowPreviewLayout.panelPadding
-        let cardSpacing = dockProcessIdentifier == nil
-            ? Self.cardSpacing
-            : DockWindowPreviewLayout.cardSpacing
+        let panelPadding = DockWindowPreviewLayout.panelPadding
+        let cardSpacing = DockWindowPreviewLayout.cardSpacing
         let availableWidth = max(1, visibleFrame.width - 64)
-        let availableHeight = max(1, visibleFrame.height - 64)
-        let screenAspectRatio = displayAspectRatio(for: screen) ?? (16.0 / 9.0)
+        let windowCount = max(viewModel.windows.count, 1)
+        let spacingWidth = CGFloat(max(windowCount - 1, 0)) * cardSpacing
+        let fixedWidth = panelPadding * 2
+            + spacingWidth
+            + CGFloat(windowCount) * DockWindowPreviewLayout.horizontalChrome
+        let aspectRatioSum = viewModel.windows.reduce(CGFloat.zero) {
+            $0 + DockWindowPreviewLayout.aspectRatio(windowSize: $1.bounds.size)
+        }
+        let targetPreviewHeight = min(
+            120,
+            max(96, visibleFrame.height / 8)
+        )
+        let maximumContentHeight = aspectRatioSum > 0
+            ? (availableWidth - fixedWidth) / aspectRatioSum
+            : targetPreviewHeight - DockWindowPreviewLayout.bottomChrome
+        let contentHeight = min(
+            targetPreviewHeight - DockWindowPreviewLayout.bottomChrome,
+            max(64, maximumContentHeight)
+        )
+        let dockPreviewHeight =
+            contentHeight + DockWindowPreviewLayout.bottomChrome
+        let cardWidths = viewModel.windows.map {
+            DockWindowPreviewLayout.cardWidth(
+                windowSize: $0.bounds.size,
+                previewHeight: dockPreviewHeight
+            )
+        }
+        let rawWidth = panelPadding * 2
+            + cardWidths.reduce(0, +)
+            + spacingWidth
+        let width = min(rawWidth, availableWidth)
+        let panelHeight = panelPadding * 2
+            + DockWindowPreviewLayout.captionHeight
+            + dockPreviewHeight
 
+        viewModel.columnCount = windowCount
+        viewModel.cardWidth = cardWidths.first ?? 200
+        viewModel.previewHeight = dockPreviewHeight
+        viewModel.needsVerticalScroll = false
+        viewModel.needsHorizontalScroll = rawWidth > availableWidth
+
+        let placement = DockPanelPlacement.previewPlacement(
+            panelSize: CGSize(width: width, height: panelHeight),
+            shadowPadding: panelPadding,
+            iconFrame: dockIconFrame,
+            anchorPoint: dockAnchorPoint ?? NSEvent.mouseLocation,
+            screenFrame: screen?.frame ?? visibleFrame,
+            visibleFrame: visibleFrame
+        )
+        let frame = NSRect(
+            origin: placement.origin,
+            size: NSSize(width: width, height: panelHeight)
+        )
+        return (frame, placement.edge, screen.flatMap(displayID(for:)))
+    }
+
+    private func visibleDockCardFrame(for panelFrame: NSRect) -> NSRect {
+        let inset = DockWindowPreviewLayout.panelPadding
+        return panelFrame.insetBy(dx: inset, dy: inset)
+    }
+
+    private func sizeAndPositionPanel(animated: Bool = false) {
         if dockProcessIdentifier != nil {
-            let windowCount = max(viewModel.windows.count, 1)
-            let spacingWidth = CGFloat(max(windowCount - 1, 0)) * cardSpacing
-            let fixedWidth = panelPadding * 2
-                + spacingWidth
-                + CGFloat(windowCount) * DockWindowPreviewLayout.horizontalChrome
-            let aspectRatioSum = viewModel.windows.reduce(CGFloat.zero) {
-                $0 + DockWindowPreviewLayout.aspectRatio(windowSize: $1.bounds.size)
-            }
-            let targetPreviewHeight = min(
-                120,
-                max(96, visibleFrame.height / 8)
-            )
-            let maximumContentHeight = aspectRatioSum > 0
-                ? (availableWidth - fixedWidth) / aspectRatioSum
-                : targetPreviewHeight - DockWindowPreviewLayout.bottomChrome
-            let contentHeight = min(
-                targetPreviewHeight - DockWindowPreviewLayout.bottomChrome,
-                max(64, maximumContentHeight)
-            )
-            let dockPreviewHeight =
-                contentHeight + DockWindowPreviewLayout.bottomChrome
-            let cardWidths = viewModel.windows.map {
-                DockWindowPreviewLayout.cardWidth(
-                    windowSize: $0.bounds.size,
-                    previewHeight: dockPreviewHeight
-                )
-            }
-            let rawWidth = panelPadding * 2
-                + cardWidths.reduce(0, +)
-                + spacingWidth
-            let width = min(rawWidth, availableWidth)
-            let panelHeight = panelPadding * 2
-                + DockWindowPreviewLayout.captionHeight
-                + dockPreviewHeight
+            guard let dockGeometry = computeDockPanelGeometry() else { return }
+            let frame = dockGeometry.frame
+            dockTargetPanelFrame = frame
+            dockLastEdge = dockGeometry.edge
+            dockLastScreenID = dockGeometry.screenID
 
-            viewModel.columnCount = windowCount
-            viewModel.cardWidth = cardWidths.first ?? 200
-            viewModel.previewHeight = dockPreviewHeight
-            viewModel.needsVerticalScroll = false
-            viewModel.needsHorizontalScroll = rawWidth > availableWidth
-
-            let origin = DockPanelPlacement.origin(
-                panelSize: CGSize(width: width, height: panelHeight),
-                iconFrame: dockIconFrame,
-                anchorPoint: dockAnchorPoint ?? NSEvent.mouseLocation,
-                screenFrame: screen?.frame ?? visibleFrame,
-                visibleFrame: visibleFrame
-            )
-            let frame = NSRect(
-                origin: origin,
-                size: NSSize(width: width, height: panelHeight)
-            )
-            if animated {
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if animated && !reduceMotion {
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.16
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    context.duration = DockPreviewMotion.resizeDuration
+                    context.timingFunction = CAMediaTimingFunction(
+                        controlPoints: 0.22, 1.0, 0.36, 1.0
+                    )
                     panel.animator().setFrame(frame, display: true)
                 }
             } else {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                panel.setFrame(frame, display: false)
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    context.allowsImplicitAnimation = false
+                    panel.animator().setFrame(frame, display: false)
+                }
                 hostingController.view.layoutSubtreeIfNeeded()
                 panel.displayIfNeeded()
                 CATransaction.commit()
             }
-            onDockPanelFrameChanged?(frame)
+            onDockPanelFrameChanged?(visibleDockCardFrame(for: frame))
             return
         }
+
+        let screen = sessionScreen ?? screenContainingPointer()
+        guard let visibleFrame = screen?.visibleFrame else { return }
+
+        let panelPadding = Self.panelPadding
+        let cardSpacing = Self.cardSpacing
+        let availableWidth = max(1, visibleFrame.width - 64)
+        let availableHeight = max(1, visibleFrame.height - 64)
+        let screenAspectRatio = displayAspectRatio(for: screen) ?? (16.0 / 9.0)
 
         var cardWidth = min(300, max(210, visibleFrame.width / 5.5))
         var previewHeight = cardWidth / screenAspectRatio
@@ -1218,8 +1461,10 @@ final class SwitcherController {
         }
 
         windowSwitchRecency.recordSelection(selected.id)
-        clearSession()
-        windowService.activate(selected)
+        clearSession(hidePeek: false)
+        windowPeekController.finishForWindowActivation(selectedWindow: selected) {
+            self.windowService.activate(selected)
+        }
     }
 
     private func selectAndCommit(_ index: Int) {
@@ -1338,6 +1583,9 @@ final class SwitcherController {
 
     private func prepareSession(menuSession: Bool) {
         sessionToken &+= 1
+        panelAnimationGeneration &+= 1
+        isDismissingDockPreview = false
+        windowPeekController.hide(animated: false)
         warmUpTask?.cancel()
         warmUpTask = nil
         cancelPendingDockLoad()
@@ -1375,15 +1623,19 @@ final class SwitcherController {
         dockProcessIdentifier = nil
         dockIconFrame = nil
         dockAnchorPoint = nil
+        dockTargetPanelFrame = nil
+        dockLastEdge = nil
+        dockLastScreenID = nil
         isLiveStreamingGlobal = false
         isDockWindowListProvisional = false
         viewModel.isDockPreview = false
         viewModel.showsCloseButtons = false
-        viewModel.hoveredIndex = nil
+        viewModel.hoveredWindowID = nil
         viewModel.needsVerticalScroll = false
         viewModel.needsHorizontalScroll = false
         hostingController.view.layer?.masksToBounds = true
         panel.hasShadow = true
+        resetPanelAlphaImmediately(1.0)
         suppressedDockWindowExpirations.removeAll()
         if hadDockPreview {
             onDockPanelFrameChanged?(nil)
@@ -1403,6 +1655,7 @@ final class SwitcherController {
         stopStreamsImmediately: Bool = true
     ) {
         sessionToken &+= 1
+        isDismissingDockPreview = false
         warmUpTask?.cancel()
         warmUpTask = nil
         coldGlobalLoadTask?.cancel()
@@ -1437,6 +1690,9 @@ final class SwitcherController {
             onMenuSessionChanged?(false)
         }
 
+        if dockProcessIdentifier != processIdentifier {
+            windowPeekController.hide(animated: true)
+        }
         if
             let dockProcessIdentifier,
             dockProcessIdentifier != processIdentifier
@@ -1454,7 +1710,7 @@ final class SwitcherController {
         isLiveStreamingGlobal = false
         viewModel.isDockPreview = true
         viewModel.showsCloseButtons = true
-        viewModel.hoveredIndex = nil
+        viewModel.hoveredWindowID = nil
         viewModel.needsVerticalScroll = false
         viewModel.needsHorizontalScroll = false
         hostingController.view.layer?.masksToBounds = false
@@ -1515,6 +1771,20 @@ final class SwitcherController {
         menuLocalKeyMonitor = nil
     }
 
+    private func handleDockPreviewHover(windowID: String?) {
+        guard dockProcessIdentifier != nil, panel.isVisible, !isDismissingDockPreview else {
+            windowPeekController.hide(animated: false)
+            return
+        }
+        let hoveredWindow = windowID.flatMap { targetID in
+            viewModel.windows.first { $0.id == targetID }
+        }
+        windowPeekController.updateHover(
+            window: hoveredWindow,
+            fallbackScreen: sessionScreen ?? screenContainingPointer()
+        )
+    }
+
     private func closeDockWindow(at index: Int) {
         guard
             let dockPID = dockProcessIdentifier,
@@ -1525,6 +1795,8 @@ final class SwitcherController {
 
         let token = sessionToken
         let window = viewModel.windows[index]
+        viewModel.hoveredWindowID = nil
+        windowPeekController.hide(animated: false)
         suppressedDockWindowExpirations[window.id] = ContinuousClock.now + Self.closeSuppressionTTL
         stopLiveUpdates()
         _ = withAnimation(.easeOut(duration: 0.14)) {
